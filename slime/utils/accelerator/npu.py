@@ -66,7 +66,16 @@ class NPUAccelerator(TorchAccelerator):
         is_capturing = getattr(module, "is_current_stream_capturing", None)
         if is_capturing is not None and is_capturing():
             return
-        module.empty_cache()
+        try:
+            module.empty_cache()
+        except RuntimeError as exc:
+            # Ascend's allocator tracks graph captures across streams.  The
+            # current-stream query above can therefore be false while a
+            # capture is still winding down elsewhere in the process.
+            # Releasing the cache is optional here; retrying it would only
+            # turn a successful weight transfer into a hard failure.
+            if "captures_underway.empty()" not in str(exc):
+                raise
 
     def supports(self, capability: str) -> bool:
         if capability in {"cuda_int4_extension", "nvml_affinity", "sglang_fp8_utils", "triton_kernels"}:
