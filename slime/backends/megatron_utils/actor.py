@@ -673,6 +673,11 @@ class MegatronTrainRayActor(TrainRayActor):
                 # Clear connection markers only after every rank is connected.
                 ray.get(self.rollout_manager.clear_updatable_num_new_engines.remote())
 
+        # Ascend's allocator rejects a TMS transition while an asynchronous
+        # graph capture is still winding down.  Synchronize before disabling
+        # TMS so weight transfer starts from a quiescent NPU stream.
+        if self.args.offload_train and hasattr(torch, "npu"):
+            torch.npu.synchronize()
         with torch_memory_saver.disable() if self.args.offload_train else nullcontext():
             print_memory("before update_weights")
             self.weight_updater.update_weights()

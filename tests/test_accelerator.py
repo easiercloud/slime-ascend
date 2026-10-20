@@ -330,6 +330,7 @@ def test_npu_backend_maps_devices_and_process_groups(monkeypatch):
     assert accelerator.weight_update_backend() == "cpu:gloo,npu:hccl"
     assert accelerator.process_group_backend("gloo") == "gloo"
     assert accelerator.distributed_device_id() is None
+    assert accelerator.ray_resource_name() == "NPU"
 
 
 @pytest.mark.unit

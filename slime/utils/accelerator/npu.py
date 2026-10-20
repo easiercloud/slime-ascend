@@ -6,6 +6,7 @@ Importing this module never imports ``torch_npu``. The runtime bootstrap in
 
 from __future__ import annotations
 
+import importlib
 from typing import Any
 
 import torch
@@ -27,6 +28,7 @@ class NPUAccelerator(TorchAccelerator):
     name = "npu"
     device_type = "npu"
     communication_backend_name = "hccl"
+    ray_resource_name = "NPU"
 
     @property
     def visible_devices_env(self) -> str:
@@ -40,6 +42,17 @@ class NPUAccelerator(TorchAccelerator):
 
     def is_available(self) -> bool:
         return is_npu_available()
+
+    def post_import_torch(self) -> None:
+        """Load Ascend's Megatron compatibility shim after torch_npu setup."""
+        try:
+            importlib.import_module("megatron_adaptor")
+        except ModuleNotFoundError as exc:
+            if exc.name != "megatron_adaptor":
+                raise
+            # The shim is supplied by the Ascend Megatron stack. Keep Slime
+            # importable when that optional dependency is not installed.
+            return
 
     def weight_update_backend(self, default: str = "nccl") -> str:
         return "cpu:gloo,npu:hccl" if default == "nccl" else default
