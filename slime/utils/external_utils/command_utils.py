@@ -132,10 +132,12 @@ def execute_train(
         except subprocess.TimeoutExpired:
             ray_running = False
         if not ray_running:
+            ray_num_cpus = os.environ.get("SLIME_RAY_NUM_CPUS")
+            cpu_resources = f"--num-cpus {int(ray_num_cpus)}" if ray_num_cpus else ""
             exec_command(
                 f"export PYTHONUNBUFFERED=1 && "
                 f"ray start --head --node-ip-address {master_addr} --port {ray_port} "
-                f"--dashboard-port {ray_dashboard_port} {device_resources} --disable-usage-stats"
+                f"--dashboard-port {ray_dashboard_port} {device_resources} {cpu_resources} --disable-usage-stats"
             )
             # `ray start` can return before the dashboard job agent registers.
             time.sleep(5)
