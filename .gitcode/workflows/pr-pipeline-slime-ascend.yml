@@ -17,13 +17,6 @@ on:
     branches: ['*']
     comments: ['^(?:/)?compile*']
 
-permissions:
-  project: read
-  repository: read
-  pr: write
-  id-token: write
-  action: read
-
 env:
   org_name: Ascend
   TARGET_BRANCH: ${{ atomgit.event.pull_request.base.ref || atomgit.base_ref || 'main' }}
@@ -40,6 +33,8 @@ stages:
     jobs:
       Detect_file_changes:
         name: Detect_file_changes
+        permissions:
+          repository: read
         runs-on: [self-hosted, default, x86, cpu=2]
         container:
           image: swr.cn-north-4.myhuaweicloud.com/atlas-ci/common:latest
@@ -113,6 +108,8 @@ stages:
 
       associate_pr_comment:
         name: associate_pr_comment
+        permissions:
+          repository: read
         runs-on: [self-hosted, default, x86, cpu=2]
         steps:
           - name: associate-pr-comment
@@ -134,6 +131,8 @@ stages:
     jobs:
       CodeCheck_pre_commit:
         name: CodeCheck_pre_commit
+        permissions:
+          repository: read
         if: ${{ jobs.Detect_file_changes.outputs.need_build_ut == 'yes' }}
         runs-on: [self-hosted, default, x86, cpu=2]
         container:
@@ -163,6 +162,9 @@ stages:
 
       SCA:
         name: SCA
+        permissions:
+          repository: read
+          id-token: write
         if: ${{ jobs.Detect_file_changes.outputs.need_build_ut == 'yes' }}
         runs-on: [self-hosted, default, x86, cpu=2]
         steps:
@@ -178,6 +180,9 @@ stages:
 
       Antipoison:
         name: Antipoison
+        permissions:
+          repository: read
+          id-token: write
         if: ${{ jobs.Detect_file_changes.outputs.need_build_ut == 'yes' }}
         runs-on: [self-hosted, default, x86, cpu=2]
         steps:
@@ -196,6 +201,8 @@ stages:
 
       ST_image_select:
         name: ST_image_select
+        permissions:
+          repository: read
         if: ${{ jobs.Detect_file_changes.outputs.need_build_ut == 'yes' }}
         runs-on: [self-hosted, default, x86, cpu=2]
         container:
@@ -226,6 +233,8 @@ stages:
     jobs:
       ST:
         name: ST
+        permissions:
+          repository: read
         select: selected_by_default
         if: ${{ jobs.Detect_file_changes.outputs.need_build_ut == 'yes' }}
         uses: .gitcode/workflows/st_job.yml
@@ -237,6 +246,8 @@ stages:
 post:
   jobs:
     query_pipeline:
+      permissions:
+        repository: read
       steps:
         - name: query_pipeline
           id: query_pipeline
