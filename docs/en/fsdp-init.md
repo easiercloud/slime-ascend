@@ -5,7 +5,10 @@ Python environment. `--fsdp-init-only` performs the communication check without
 loading weights. Alternatively, `--fsdp-model-check --hf-checkpoint /local/model`
 validates Qwen3 forward/backward and a fixed AdamW step against an unsharded HF
 reference on exactly two training devices. Both modes require `--fsdp-init-report`.
-GRPO, generation, weight publication and checkpoints remain unimplemented.
+`--fsdp-grpo-check` exercises fixed-rollout BatchBuilder/object-store/actor.train
+GRPO updates. It requires two training devices and an init report; see the
+slime-ascend delivery's `docs/features/fsdp2-grpo.md` for the fixture and limits.
+Generation, weight publication and checkpoints remain unimplemented.
 The slime-ascend delivery documents the model check in `docs/features/fsdp2-model.md`.
 
 Run the driver with the original serving Python. Pass an absolute training
@@ -45,8 +48,8 @@ is outside this milestone. Native extension compilation may slow first startup.
 
 Rejected configurations include offload, colocation, critic/PPO, reference/KL,
 OPD, fault tolerance, checkpoint load/save, routing replay and non-object-store
-rollout transport. The GRPO option here selects the intended future algorithm;
-no GRPO loss is computed during initialization.
+rollout transport. No GRPO loss is computed during initialization; the separate
+`--fsdp-grpo-check` mode runs fixed-rollout GRPO training and numerical checks.
 
 The existing Megatron entry remains the default. Its checkpoint fallback is
 backend-specific; FSDP initialization starts with an empty restore plan. Tests

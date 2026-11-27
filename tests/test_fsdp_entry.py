@@ -79,3 +79,16 @@ def test_model_check_parser_stays_lazy(cli, tmp_path):
     cli.extend(["--hf-checkpoint", str(tmp_path)])
     args = parse_args()
     assert args.fsdp_model_check and not args.fsdp_init_only
+
+
+@pytest.mark.parametrize("extra", [[], ["--entropy-coef", "0.1"], ["--normalize-advantages"],
+                                   ["--rollout-temperature", "0"], ["--use-dynamic-batch-size"]])
+def test_grpo_check_parser_and_rejections(cli, tmp_path, extra):
+    (tmp_path / "config.json").write_text('{"model_type": "qwen3"}')
+    cli[cli.index("--fsdp-init-only")] = "--fsdp-grpo-check"
+    cli.extend(["--hf-checkpoint", str(tmp_path), *extra])
+    if extra:
+        with pytest.raises(ValueError):
+            parse_args()
+    else:
+        assert parse_args().fsdp_grpo_check

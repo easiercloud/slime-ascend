@@ -186,6 +186,12 @@ class RayTrainGroup:
 
     def update_weights(self) -> None:
         """Publish actor weights; disk reload is coordinated after all ranks save."""
+        if getattr(self.args, "fsdp_online_check", False):
+            from slime.backends.fsdp_utils.publication import publish_to_engines
+
+            result = publish_to_engines(self)
+            self._disk_weight_version = int(result["weight_version"])
+            return result
         if not self._full_disk_weight_update_enabled():
             ray.get([actor.update_weights.remote() for actor in self._actor_handlers])
             return

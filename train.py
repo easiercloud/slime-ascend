@@ -101,7 +101,17 @@ def train(args, pgs, rollout_manager, num_rollout_per_epoch, restore_plan):
 
 def main(args, restore_plan):
     """Own the attempt's exit policy; actors only clean up their own resources."""
-    if getattr(args, "fsdp_init_only", False) or getattr(args, "fsdp_model_check", False):
+    if getattr(args, "fsdp_checkpoint_check", False):
+        from slime.backends.fsdp_utils.checkpoint_check import run_checkpoint_check
+
+        run_checkpoint_check(args)
+        return
+    if getattr(args, "fsdp_online_check", False):
+        from slime.backends.fsdp_utils.online_check import run_online_check
+
+        run_online_check(args, restore_plan)
+        return
+    if any(getattr(args, mode, False) for mode in ("fsdp_init_only", "fsdp_model_check", "fsdp_grpo_check")):
         from slime.backends.fsdp_utils.preflight import run_initialization_check
 
         run_initialization_check(args)

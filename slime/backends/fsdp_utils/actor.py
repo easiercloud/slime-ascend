@@ -32,10 +32,21 @@ class FSDPTrainRayActor(TrainRayActor):
 
         self.provider = FSDPTurbo.__name__
         self.provider_config = FSDPTurboConfig.__name__
+        self.grpo_trainer = None
+        self.grpo_observer = None
+        self.weight_version = getattr(args, "update_weight_start_version", 0)
         self.train_parallel_config = {
             "dp_size": self._world_size, "cp_size": 1, "vpp_size": 1,
             "microbatch_group_size_per_vp_stage": 1,
         }
+        if getattr(args, "fsdp_checkpoint_load", None):
+            from .checkpoint import load
+            from .trainer import GRPOTrainer
+
+            self.grpo_trainer = GRPOTrainer(args)
+            metadata = load(self.grpo_trainer, args.fsdp_checkpoint_load)
+            self.weight_version = max(self.weight_version, metadata["weight_version"])
+            return metadata["next_rollout_id"]
         return args.start_rollout_id
 
     def check_runtime(self):
@@ -81,19 +92,61 @@ class FSDPTrainRayActor(TrainRayActor):
 
     def shutdown(self):
         """Destroy this actor's process groups before Ray releases its resources."""
+        self.grpo_trainer = self.grpo_observer = None
         if dist.is_initialized():
             dist.destroy_process_group()
         set_gloo_group(None)
         return {"rank": self._rank, "distributed_initialized": dist.is_initialized()}
 
     def train(self, rollout_id, rollout_data_ref, external_data=None):
-        raise NotImplementedError("FSDP GRPO training is not implemented yet")
+        from slime.backends.fsdp_utils.trainer import GRPOTrainer
+        from slime.utils.data import process_rollout_data
+
+        if not (self.args.fsdp_grpo_check or self.args.fsdp_online_check or getattr(self.args, "fsdp_checkpoint_check", False)) or external_data is not None:
+            raise ValueError("FSDP train currently supports the fixed GRPO check without external data")
+        data = process_rollout_data(rollout_data_ref, self._rank, self._world_size)
+        if self.grpo_trainer is None:
+            self.grpo_trainer = GRPOTrainer(self.args)
+        result = self.grpo_trainer.train_batch(rollout_id, data, self.grpo_observer)
+        if self.grpo_observer is not None:
+            result["validation"] = self.grpo_observer.report(self.grpo_trainer)
+            self.grpo_observer = None
+        return result
+
+    def prepare_grpo_check(self, rollout_data_ref):
+        from slime.backends.fsdp_utils.grpo_check import GRPOOracle
+        from slime.utils.data import process_rollout_data
+
+        data = process_rollout_data(rollout_data_ref, self._rank, self._world_size)
+        self.grpo_observer = GRPOOracle(self.args, data)
+        return {"rank": self._rank, "reference_ready": True}
 
     def save_model(self, rollout_id, force_sync=False):
-        raise NotImplementedError("FSDP checkpoint saving is not implemented yet")
+        from .checkpoint import save
+
+        if not getattr(self.args, "fsdp_checkpoint_save", None) or self.grpo_trainer is None:
+            raise ValueError("FSDP save requires --fsdp-checkpoint-save and an initialized trainer")
+        # Writes are always synchronous; force_sync needs no separate behavior.
+        return save(self.grpo_trainer, self.args.fsdp_checkpoint_save, rollout_id, self.weight_version)
+
+    def checkpoint_probe(self):
+        from .checkpoint_check import state_probe
+
+        if not getattr(self.args, "fsdp_checkpoint_check", False):
+            raise ValueError("State probe requires --fsdp-checkpoint-check")
+        return state_probe(self.grpo_trainer, self.weight_version)
 
     def update_weights(self):
-        raise NotImplementedError("FSDP weight publication is not implemented yet")
+        from slime.backends.fsdp_utils.trainer import GRPOTrainer
+        from slime.backends.fsdp_utils.weight_sync import export_weights
+
+        if not self.args.fsdp_online_check:
+            raise ValueError("Weight publication requires --fsdp-online-check")
+        if self.grpo_trainer is None:
+            self.grpo_trainer = GRPOTrainer(self.args)
+        report = export_weights(self.grpo_trainer, self.weight_version + 1)
+        self.weight_version += 1
+        return report
 
     def sleep(self, tags=None):
         raise NotImplementedError("FSDP offload is not supported")

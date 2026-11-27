@@ -1,18 +1,23 @@
 """Parse FSDP configuration without importing the Megatron stack."""
 
 import argparse
+import math
 import os
+import sys
 from pathlib import Path
 
 
 def validate_fsdp_args(args):
     """Reject features that have not yet been integrated with this backend."""
     model_check = getattr(args, "fsdp_model_check", False)
-    if not args.fsdp_init_only and not model_check:
-        raise ValueError("Choose --fsdp-init-only or --fsdp-model-check; GRPO training is not implemented yet")
+    grpo_check = getattr(args, "fsdp_grpo_check", False)
+    online_check = getattr(args, "fsdp_online_check", False)
+    checkpoint_check = getattr(args, "fsdp_checkpoint_check", False)
+    if not args.fsdp_init_only and not model_check and not grpo_check and not online_check and not checkpoint_check:
+        raise ValueError("Choose --fsdp-init-only, --fsdp-model-check or --fsdp-grpo-check; online training is not implemented yet")
     if args.fsdp_init_report is None:
         raise ValueError("FSDP checks require --fsdp-init-report")
-    if model_check:
+    if model_check or grpo_check or online_check or checkpoint_check:
         if args.actor_num_gpus_per_node != 2:
             raise ValueError("--fsdp-model-check requires exactly two training devices")
         if not args.hf_checkpoint or not (Path(args.hf_checkpoint) / "config.json").is_file():
@@ -40,6 +45,77 @@ def validate_fsdp_args(args):
         raise ValueError("FSDP currently requires --rollout-data-transport object-store")
     if args.update_weight_mode != "full":
         raise ValueError("FSDP currently supports only full weight updates")
+    if grpo_check or online_check or checkpoint_check:
+        validate_grpo_args(args)
+    checkpoint_save = getattr(args, "fsdp_checkpoint_save", None)
+    checkpoint_load = getattr(args, "fsdp_checkpoint_load", None)
+    if checkpoint_save or checkpoint_load or checkpoint_check:
+        if not checkpoint_check:
+            raise ValueError("Trainer checkpoint save/load currently requires --fsdp-checkpoint-check")
+        if not checkpoint_save:
+            raise ValueError("Checkpoint check requires --fsdp-checkpoint-save")
+        if checkpoint_load and not (Path(checkpoint_load) / "COMMITTED.json").is_file():
+            raise ValueError("--fsdp-checkpoint-load must name a committed iter directory")
+        if args.start_rollout_id not in (None, 0):
+            raise ValueError("Checkpoint check owns rollout progress; do not override start-rollout-id")
+        if args.use_rollout_logprobs:
+            raise ValueError("Checkpoint fixture recomputes actor logprobs")
+        if (args.rollout_batch_size, args.n_samples_per_prompt, args.global_batch_size, args.micro_batch_size) != (2, 4, 4, 2):
+            raise ValueError("Checkpoint fixture requires batch sizes 2/4/4/2")
+    if online_check:
+        if args.update_weight_transport != "disk" or not args.update_weight_disk_dir:
+            raise ValueError("FSDP online check requires disk weight transport and --update-weight-disk-dir")
+        if not args.update_weight_disk_keep_files or args.flush_cache_interval != 1:
+            raise ValueError("FSDP online check requires retained snapshots and flush-cache-interval=1")
+        if args.rollout_num_gpus != 2 or args.rollout_num_gpus_per_engine != 2 or args.num_gpus_per_node != 4:
+            raise ValueError("FSDP online check requires two training and two serving devices (one TP2 engine)")
+        if args.num_rollout != 2 or not args.prompt_data or args.debug_train_only:
+            raise ValueError("FSDP online check requires num-rollout=2, prompt-data and live serving")
+        for name in ("rollout_external", "sglang_config", "update_weight_local_checkpoint_dir",
+                     "custom_update_weight_post_write_path", "eval_interval", "save_interval", "ci_test",
+                     "prefill_num_servers", "sglang_quantization", "use_rollout_logprobs"):
+            if getattr(args, name, None):
+                raise ValueError(f"{name} is not supported by the FSDP online check")
+        if args.rollout_function_path != "slime.rollout.sglang_rollout.generate_rollout":
+            raise ValueError("FSDP online check requires synchronous SGLang rollout")
+        if args.rollout_top_k != -1 or args.sglang_dp_size != 1 or args.sglang_pp_size != 1:
+            raise ValueError("FSDP online check requires untruncated sampling and a single TP2 engine")
+
+
+def validate_grpo_args(args):
+    for name in (
+        "entropy_coef", "normalize_advantages", "calculate_per_token_loss", "use_tis",
+        "use_opsm", "get_mismatch_metrics", "use_score_centering", "use_dynamic_batch_size",
+        "use_rollout_entropy", "reset_optimizer_states", "use_stateless_adam",
+        "custom_loss_function_path", "custom_advantage_function_path",
+        "custom_tis_function_path", "custom_pg_loss_reducer_function_path",
+        "custom_reward_post_process_path", "custom_convert_samples_to_train_data_path",
+    ):
+        if getattr(args, name, None):
+            raise ValueError(f"--{name.replace('_', '-')} is not supported by the FSDP GRPO stage")
+    if args.loss_type != "policy_loss" or getattr(args, "pg_loss_type", None) not in (None, "ppo"):
+        raise ValueError("FSDP GRPO requires the PPO-clipped policy_loss objective")
+    if not args.compute_advantages_and_returns or not args.rewards_normalization:
+        raise ValueError("FSDP GRPO requires BatchBuilder reward normalization and advantage computation")
+    if args.rollout_top_p != 1.0:
+        raise ValueError("FSDP GRPO currently requires --rollout-top-p 1")
+    for name in ("lr", "rollout_temperature", "fsdp_adam_eps"):
+        value = getattr(args, name)
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError(f"{name} must be finite and positive")
+    for name in ("eps_clip", "clip_grad", "fsdp_weight_decay"):
+        value = getattr(args, name)
+        if not math.isfinite(value) or value < 0:
+            raise ValueError(f"{name} must be finite and nonnegative")
+    if args.eps_clip > 1:
+        raise ValueError("eps_clip must not exceed 1")
+    if args.eps_clip_high is not None and (not math.isfinite(args.eps_clip_high) or args.eps_clip_high < 0):
+        raise ValueError("eps_clip_high must be finite and nonnegative")
+    if args.eps_clip_c is not None and (not math.isfinite(args.eps_clip_c) or args.eps_clip_c <= 1):
+        raise ValueError("eps_clip_c must be finite and greater than 1")
+    for name in ("fsdp_adam_beta1", "fsdp_adam_beta2"):
+        if not 0 <= getattr(args, name) < 1:
+            raise ValueError(f"{name} must be in [0, 1)")
 
 
 def parse_fsdp_args(extra_args_provider):
@@ -54,16 +130,39 @@ def parse_fsdp_args(extra_args_provider):
     mode.add_argument("--fsdp-init-only", action="store_true")
     mode.add_argument("--fsdp-model-check", action="store_true",
                       help="Validate Qwen3 loading, sharding, backward and a fixed AdamW step; no GRPO")
+    mode.add_argument("--fsdp-grpo-check", action="store_true",
+                      help="Validate two GRPO updates through BatchBuilder and actor.train on a fixed fixture")
+    mode.add_argument("--fsdp-online-check", action="store_true",
+                      help="Validate two real SGLang rollouts, GRPO updates and full disk weight synchronization")
+    mode.add_argument("--fsdp-checkpoint-check", action="store_true",
+                      help="Validate trainer save/restore and exact continuation using a fixed GRPO batch")
+    parser.add_argument("--fsdp-checkpoint-save", type=Path,
+                        help="Training checkpoint root, separate from HF inference snapshots")
+    parser.add_argument("--fsdp-checkpoint-load", type=Path,
+                        help="Explicit committed iter directory; always restores optimizer and per-rank RNG")
+    parser.add_argument("--fsdp-adam-beta1", type=float, default=0.9)
+    parser.add_argument("--fsdp-adam-beta2", type=float, default=0.999)
+    parser.add_argument("--fsdp-adam-eps", type=float, default=1e-6)
+    parser.add_argument("--fsdp-weight-decay", type=float, default=0.01)
     parser.add_argument("--fsdp-init-report", type=Path)
     parser.add_argument("--debug-train-only", action="store_true")
     parser.add_argument("--debug-rollout-only", action="store_true")
     parser.add_argument("--load-debug-rollout-data")
     parser.set_defaults(num_rollout=0, rollout_batch_size=2, n_samples_per_prompt=4,
-                        global_batch_size=8, advantage_estimator="grpo", kl_loss_coef=0.0)
+                        global_batch_size=8, advantage_estimator="grpo", kl_loss_coef=0.0,
+                        fp16=False, bf16=True)
+    if "--fsdp-online-check" in sys.argv:
+        from slime.backends.sglang_utils.arguments import add_sglang_arguments
+
+        parser = add_sglang_arguments(parser)
     args = parser.parse_args()
     validate_fsdp_args(args)
     # The initialization check owns no rollout engines or checkpoint state.
-    args.debug_train_only = True
+    args.debug_train_only = not args.fsdp_online_check
     args, restore_plan = slime_validate_args(args)
+    if args.fsdp_online_check:
+        from slime.backends.sglang_utils.arguments import validate_args as validate_sglang_args
+
+        validate_sglang_args(args)
     validate_fsdp_args(args)
     return args, restore_plan

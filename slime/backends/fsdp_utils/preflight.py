@@ -45,6 +45,10 @@ def run_initialization_check(args):
         models = None
         if args.fsdp_model_check:
             models = ray.get([actor.check_model.remote() for actor in group._actor_handlers], timeout=900)
+        grpo = None
+        if args.fsdp_grpo_check:
+            from slime.backends.fsdp_utils.grpo_fixture import run_grpo_check
+            grpo = run_grpo_check(args, group)
         shutdown = ray.get([actor.shutdown.remote() for actor in group._actor_handlers], timeout=60)
         assert all(not item["distributed_initialized"] for item in shutdown)
         result = {"passed": True, "scope": "actor initialization only; no model loaded or generation run",
@@ -53,11 +57,17 @@ def run_initialization_check(args):
             result.update(passed=all(item["passed"] for item in models),
                           scope="Qwen3 masked CE forward/backward/AdamW validation; no GRPO or generation",
                           models=models)
+        if grpo is not None:
+            result.update(passed=all(item["validation"]["passed"] for item in grpo["ranks"]),
+                          scope="Fixed rollout BatchBuilder/object-store/actor.train GRPO validation; no generation or weight publication",
+                          grpo=grpo)
         args.fsdp_init_report.parent.mkdir(parents=True, exist_ok=True)
         args.fsdp_init_report.write_text(json.dumps(result, indent=2) + "\n")
         if not result["passed"]:
-            raise RuntimeError(f"FSDP model numerical checks failed; see {args.fsdp_init_report}")
+            raise RuntimeError(f"FSDP numerical checks failed; see {args.fsdp_init_report}")
         marker = "FSDP_MODEL_CHECK_PASSED" if models is not None else "FSDP_ACTOR_INITIALIZATION_PASSED"
+        if grpo is not None:
+            marker = "FSDP_GRPO_CHECK_PASSED"
         print(marker, json.dumps(result), flush=True)
     finally:
         if group is not None:

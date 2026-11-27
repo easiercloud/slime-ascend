@@ -376,6 +376,13 @@ class SGLangEngine(RayActor):
             return
         url = f"http://{self.server_host}:{self.server_port}/get_weight_version"
         response = requests.get(url, timeout=self.args.rollout_health_check_timeout)
+        if response.status_code == 404:
+            # SGLang 0.5.21 moved this field to model_info. Do not fall back
+            # on authentication/server errors or fabricate a local version.
+            response = requests.get(
+                f"http://{self.server_host}:{self.server_port}/model_info",
+                timeout=self.args.rollout_health_check_timeout,
+            )
         response.raise_for_status()
         return response.json()["weight_version"]
 
