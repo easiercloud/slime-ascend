@@ -101,6 +101,12 @@ def train(args, pgs, rollout_manager, num_rollout_per_epoch, restore_plan):
 
 def main(args, restore_plan):
     """Own the attempt's exit policy; actors only clean up their own resources."""
+    if getattr(args, "fsdp_init_only", False) or getattr(args, "fsdp_model_check", False):
+        from slime.backends.fsdp_utils.preflight import run_initialization_check
+
+        run_initialization_check(args)
+        return
+
     with Cleanup() as cleanup:
         init_tracking(args)
         startup = None

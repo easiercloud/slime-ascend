@@ -1,5 +1,6 @@
 import copy
 import os
+import shlex
 import shutil
 import time
 from pathlib import Path
@@ -104,9 +105,14 @@ class RayTrainGroup:
             env_vars["ENABLE_ROUTING_REPLAY"] = "1"
 
         if self._actor_cls is None:
-            from slime.backends.megatron_utils.actor import MegatronTrainRayActor
+            if getattr(self.args, "train_backend", "megatron") == "fsdp":
+                from slime.backends.fsdp_utils.actor import FSDPTrainRayActor
 
-            actor_impl = MegatronTrainRayActor
+                actor_impl = FSDPTrainRayActor
+            else:
+                from slime.backends.megatron_utils.actor import MegatronTrainRayActor
+
+                actor_impl = MegatronTrainRayActor
         else:
             actor_impl = self._actor_cls
 
@@ -114,6 +120,8 @@ class RayTrainGroup:
             **accelerator.ray_remote_options(1),
             "runtime_env": {"env_vars": add_default_ray_env_vars(env_vars)},
         }
+        if getattr(self.args, "train_backend", "megatron") == "fsdp":
+            actor_options["runtime_env"]["py_executable"] = shlex.quote(self.args.fsdp_python_executable)
         if getattr(self.args, "rollout_data_transport", "object-store") == "nixl":
             actor_options["enable_tensor_transport"] = True
         TrainRayActor = ray.remote(**actor_options)(actor_impl)

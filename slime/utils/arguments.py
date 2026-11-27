@@ -8,8 +8,6 @@ from typing import Any
 
 import yaml
 
-from slime.backends.sglang_utils.arguments import sglang_parse_args
-from slime.backends.sglang_utils.arguments import validate_args as sglang_validate_args
 from slime.backends.sglang_utils.external import apply_external_engine_info_to_args
 from slime.observability.logging_utils import configure_logger
 from slime.utils.eval_config import EvalDatasetConfig, build_eval_dataset_configs, ensure_dataset_list
@@ -1721,7 +1719,7 @@ def _pre_parse_mode():
     the final ``args`` after Phase 2 parsing.
     """
     temp_parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
-    temp_parser.add_argument("--train-backend", type=str, choices=["megatron"], default="megatron")
+    temp_parser.add_argument("--train-backend", type=str, choices=["megatron", "fsdp"], default="megatron")
     temp_parser.add_argument("--debug-rollout-only", action="store_true", default=False)
     temp_parser.add_argument("--debug-train-only", action="store_true", default=False)
     temp_parser.add_argument("--load-debug-rollout-data", type=str, default=None)
@@ -1741,6 +1739,15 @@ def parse_args(add_custom_arguments=None, *, return_restore_plan=False):
     add_slime_arguments = get_slime_extra_args_provider(add_custom_arguments)
 
     pre = _pre_parse_mode()
+    if pre.train_backend == "fsdp":
+        from slime.backends.fsdp_utils.arguments import parse_fsdp_args
+
+        args, restore_plan = parse_fsdp_args(add_slime_arguments)
+        return (args, restore_plan) if return_restore_plan else args
+
+    from slime.backends.sglang_utils.arguments import sglang_parse_args
+    from slime.backends.sglang_utils.arguments import validate_args as sglang_validate_args
+
     skip_sglang = pre.debug_train_only or pre.load_debug_rollout_data is not None
 
     # Phase 1: Parse sglang args independently (separate parser, parse_known_args).
@@ -1963,7 +1970,21 @@ def slime_validate_args(args):
     # HuggingFace/finetune fallback can replace --load or disable optimizer load.
     from slime.data.checkpoint import resolve_checkpoint
 
-    args, restore_plan = resolve_checkpoint(args)
+    if getattr(args, "train_backend", "megatron") == "fsdp":
+        from slime.data.checkpoint import RestorePlan
+
+        restore_plan = RestorePlan()
+        if args.start_rollout_id is None:
+            args.start_rollout_id = 0
+    else:
+        args, restore_plan = resolve_checkpoint(args)
+        _resolve_megatron_initial_weights(args)
+
+    return _validate_common_training_args(args, restore_plan, get_pg_loss_type)
+
+
+def _resolve_megatron_initial_weights(args):
+    """Apply Megatron checkpoint/HF fallback only to the Megatron backend."""
     load_is_megatron = (
         args.load is not None
         and os.path.exists(args.load)
@@ -1987,6 +2008,9 @@ def slime_validate_args(args):
         if args.start_rollout_id is None:
             args.start_rollout_id = 0
 
+
+def _validate_common_training_args(args, restore_plan, get_pg_loss_type):
+    """Validate shared training and rollout options after backend checkpoint setup."""
     if args.eval_interval is not None:
         assert args.eval_datasets, "Evaluation datasets must be configured when eval_interval is set."
 
