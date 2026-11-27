@@ -51,7 +51,12 @@ def save_checkpoint(args, rollout_id, actor_model, critic_model, rollout_manager
     recoverable = training_recovery_enabled(args)
     # A recovery boundary must wait for async model writes to finish before it
     # can declare earlier batches safe to discard.
-    force_sync = straw_checkpoint or recoverable or args.release_train or rollout_id == args.num_rollout - 1
+    fsdp_sync = getattr(args, "fsdp_sync_train", False)
+    force_sync = fsdp_sync or straw_checkpoint or recoverable or args.release_train or rollout_id == args.num_rollout - 1
+    if fsdp_sync:
+        from slime.backends.fsdp_utils.resume import prepare_save
+
+        prepare_save(args, rollout_id)
     if straw_checkpoint and (Path(args.save) / "rollout" / f"committed_{rollout_id}.json").exists():
         raise FileExistsError("Refusing to overwrite a committed straw checkpoint")
     if actor_trains:
@@ -59,6 +64,10 @@ def save_checkpoint(args, rollout_id, actor_model, critic_model, rollout_manager
     if args.use_critic:
         critic_model.save_model(rollout_id, force_sync=force_sync)
     ray.get(rollout_manager.save.remote(rollout_id))
+    if fsdp_sync:
+        from slime.backends.fsdp_utils.resume import commit
+
+        commit(args, rollout_id, actor_model._disk_weight_version)
     if straw_checkpoint:
         # Failed saves raise above; publish only after all saves return.
         model_args = [actor_model.args]

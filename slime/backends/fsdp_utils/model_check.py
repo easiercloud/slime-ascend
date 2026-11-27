@@ -10,12 +10,12 @@ import math
 
 import torch
 import torch.distributed as dist
+import torch.nn.functional as F
 from torch.distributed.tensor import DTensor
 from torch.distributed.fsdp import FSDPModule
 
 from slime.utils import accelerator
-from .model import (causal_loss_sum, globally_normalized_loss, load_qwen3,
-                    make_check_optimizer, wrap_qwen3)
+from .model import load_model, tied_embeddings, wrap_model
 
 
 class Comparison:
@@ -50,6 +50,27 @@ def fixed_batch(rank, device):
     return ids, mask.long()
 
 
+def causal_loss_sum(logits, input_ids, attention_mask):
+    """Sum next-token CE over valid adjacent tokens; padding contributes zero."""
+    valid = attention_mask[:, 1:].bool() & attention_mask[:, :-1].bool()
+    labels = input_ids[:, 1:].masked_fill(~valid, -100)
+    return F.cross_entropy(logits[:, :-1].float().reshape(-1, logits.size(-1)),
+                           labels.reshape(-1), ignore_index=-100, reduction="sum"), valid.sum()
+
+
+def globally_normalized_loss(loss_sum, global_tokens, world_size):
+    """Compensate FSDP's mean gradient reduction for variable token counts."""
+    if global_tokens <= 0:
+        raise ValueError("A training batch must contain at least one valid next-token target")
+    return loss_sum * (world_size / global_tokens)
+
+
+def make_check_optimizer(parameters):
+    """Fixed acceptance-test optimizer; production optimizer policy is future work."""
+    return torch.optim.AdamW(parameters, lr=1e-4, betas=(0.9, 0.999), eps=1e-6,
+                             weight_decay=0.01, foreach=False)
+
+
 def check_model(args):
     from fsdp_turbo.utils.device import set_accelerator_compatible
 
@@ -64,7 +85,9 @@ def check_model(args):
     dist.all_reduce(count)
     total_tokens = int(count.item())
     print(f"[model-check rank={rank}] loading unsharded reference", flush=True)
-    reference = load_qwen3(args.hf_checkpoint, torch.bfloat16).to(device)
+    reference = load_model(args.hf_checkpoint, torch.bfloat16).to(device)
+    if reference.config.attention_dropout != 0:
+        raise ValueError("Deterministic model validation requires attention_dropout=0")
     ref_logits = reference(input_ids=ids, attention_mask=mask, use_cache=False).logits
     ref_sum, _ = causal_loss_sum(ref_logits, ids, mask)
     globally_normalized_loss(ref_sum, total_tokens, world).backward()
@@ -98,8 +121,8 @@ def check_model(args):
     del ref_optimizer
     gc.collect()
     print(f"[model-check rank={rank}] loading FP32 master weights and wrapping FSDP", flush=True)
-    model = load_qwen3(args.hf_checkpoint, torch.float32)
-    turbo = wrap_qwen3(model, world)
+    model = load_model(args.hf_checkpoint, torch.float32)
+    turbo = wrap_model(model, world)
     parameters = dict(model.named_parameters())
     if set(parameters) != set(initial):
         raise ValueError("Wrapping changed unique parameter names")
@@ -108,7 +131,7 @@ def check_model(args):
         raise ValueError("Expected all parameters to be DTensors")
     local_numel = sum(p.to_local().numel() for p in parameters.values())
     units = sum(isinstance(module, FSDPModule) for module in model.modules())
-    tied = model.model.embed_tokens.weight is model.lm_head.weight
+    tied = tied_embeddings(model)
     initial_comparison = Comparison()
     for name, parameter in parameters.items():
         initial_comparison.add(parameter.full_tensor(), initial[name])

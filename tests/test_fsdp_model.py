@@ -4,7 +4,8 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from slime.backends.fsdp_utils.model import causal_loss_sum, globally_normalized_loss, load_qwen3
+from slime.backends.fsdp_utils.model import load_model
+from slime.backends.fsdp_utils.model_check import causal_loss_sum, globally_normalized_loss
 
 
 def test_variable_length_gradients_match_global_token_mean():
@@ -31,10 +32,10 @@ def test_empty_batch_is_rejected():
 
 def test_loading_requires_local_checkpoint(tmp_path):
     with pytest.raises(ValueError, match="local"):
-        load_qwen3(tmp_path, torch.float32)
+        load_model(tmp_path, torch.float32)
 
 
 def test_loading_rejects_unvalidated_architecture(tmp_path):
-    (tmp_path / "config.json").write_text('{"model_type": "llama"}')
-    with pytest.raises(ValueError, match="dense qwen3 only"):
-        load_qwen3(tmp_path, torch.float32)
+    (tmp_path / "config.json").write_text('{"model_type": "gpt2"}')
+    with pytest.raises(ValueError, match="Unsupported HuggingFace model type"):
+        load_model(tmp_path, torch.float32)

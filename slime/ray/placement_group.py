@@ -235,6 +235,8 @@ def create_training_models(args, pgs, rollout_manager, actor_cls=None):
         start_rollout_ids = actor_start_rollout_ids
 
     assert len(set(start_rollout_ids)) == 1
+    if getattr(args, "fsdp_sync_train", False) and start_rollout_ids[0] != args.start_rollout_id:
+        raise ValueError("Restored FSDP trainer progress differs from the selected data boundary")
 
     if args.start_rollout_id is None:
         args.start_rollout_id = start_rollout_ids[0]
@@ -256,6 +258,9 @@ class RolloutStartup:
     num_rollout_per_epoch: int | None = None
 
     def close(self, *, failed):
+        # This first FSDP path supports a cold restart from a durable checkpoint.
+        if getattr(self.args, "fsdp_sync_train", False):
+            failed = False
         timeout = getattr(self.args, "rollout_cleanup_timeout", 60)
         with Cleanup(timeout) as cleanup:
             if failed and self.serving is not None:
@@ -362,6 +367,8 @@ def _attach_rollout_manager(startup):
         # connections. Manager attachment restores the data/checkpoint boundary.
         resume = ray.get(manager.attach_training.remote(args, deployment))
         restore_plan, reused = resume.restore_plan, resume.reused
+        if reused and getattr(args, "fsdp_sync_train", False):
+            raise ValueError("FSDP synchronous resume requires a fresh serving session")
         args = startup.args = resume.apply(args)
         logger.info("%s serving session %s", "Reusing" if reused else "Created", name)
     num_rollout_per_epoch = None

@@ -102,7 +102,7 @@ class FSDPTrainRayActor(TrainRayActor):
         from slime.backends.fsdp_utils.trainer import GRPOTrainer
         from slime.utils.data import process_rollout_data
 
-        if not (self.args.fsdp_grpo_check or self.args.fsdp_online_check or getattr(self.args, "fsdp_checkpoint_check", False)) or external_data is not None:
+        if not (self.args.fsdp_grpo_check or self.args.fsdp_online_check or getattr(self.args, "fsdp_checkpoint_check", False) or getattr(self.args, "fsdp_sync_train", False)) or external_data is not None:
             raise ValueError("FSDP train currently supports the fixed GRPO check without external data")
         data = process_rollout_data(rollout_data_ref, self._rank, self._world_size)
         if self.grpo_trainer is None:
@@ -140,13 +140,19 @@ class FSDPTrainRayActor(TrainRayActor):
         from slime.backends.fsdp_utils.trainer import GRPOTrainer
         from slime.backends.fsdp_utils.weight_sync import export_weights
 
-        if not self.args.fsdp_online_check:
+        if not (self.args.fsdp_online_check or getattr(self.args, "fsdp_sync_train", False)):
             raise ValueError("Weight publication requires --fsdp-online-check")
         if self.grpo_trainer is None:
             self.grpo_trainer = GRPOTrainer(self.args)
         report = export_weights(self.grpo_trainer, self.weight_version + 1)
         self.weight_version += 1
         return report
+
+    def training_progress(self):
+        trainer = self.grpo_trainer
+        return {"rank": self._rank, "pid": os.getpid(), "weight_version": self.weight_version,
+                "optimizer_steps": trainer.optimizer_steps if trainer else 0,
+                "last_rollout_id": trainer.last_rollout_id if trainer else None}
 
     def sleep(self, tags=None):
         raise NotImplementedError("FSDP offload is not supported")

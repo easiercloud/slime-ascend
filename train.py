@@ -14,12 +14,19 @@ def train(args, pgs, rollout_manager, num_rollout_per_epoch, restore_plan):
     release_train = args.release_train
 
     actor_model, critic_model = create_training_models(args, pgs, rollout_manager)
+    sync_report = None
+    if getattr(args, "fsdp_sync_train", False):
+        from slime.backends.fsdp_utils.audit import SyncReport
+
+        sync_report = SyncReport(args, actor_model)
 
     if args.offload_rollout and not release_train:
         ray.get(rollout_manager.onload_weights.remote())
 
     # Always push actor weights to rollout once weights are loaded.
-    actor_model.update_weights()
+    publication = actor_model.update_weights()
+    if sync_report:
+        sync_report.publish(publication)
     # Reattached async producers stay paused until restored weights are installed.
     # This startup notification resumes them once, before entering the train loop.
     ray.get(rollout_manager.training_ready.remote())
@@ -64,7 +71,9 @@ def train(args, pgs, rollout_manager, num_rollout_per_epoch, restore_plan):
             else:
                 ray.get(value_refs)
         else:
-            ray.get(actor_model.async_train(rollout_id, rollout_data_ref))
+            training = ray.get(actor_model.async_train(rollout_id, rollout_data_ref))
+            if sync_report:
+                sync_report.trained(rollout_id, training)
 
         # Runtime completion releases queue capacity, without claiming that the
         # model/optimizer or this data progress have a durable joint checkpoint.
@@ -86,7 +95,9 @@ def train(args, pgs, rollout_manager, num_rollout_per_epoch, restore_plan):
         if args.offload_rollout and not release_train:
             ray.get(rollout_manager.onload_weights.remote())
         was_paused = ray.get(rollout_manager.pause_rollout_admission.remote())
-        actor_model.update_weights()
+        publication = actor_model.update_weights()
+        if sync_report:
+            sync_report.publish(publication)
         # Final evaluation uses the synchronized engines directly. Keep training
         # producers paused when no later rollout will consume their new work.
         if rollout_id + 1 < args.num_rollout:
@@ -97,6 +108,8 @@ def train(args, pgs, rollout_manager, num_rollout_per_epoch, restore_plan):
 
         if should_run_periodic_action(rollout_id, args.eval_interval, num_rollout_per_epoch):
             ray.get(rollout_manager.eval.remote(rollout_id))
+    if sync_report:
+        sync_report.finish(actor_model)
 
 
 def main(args, restore_plan):

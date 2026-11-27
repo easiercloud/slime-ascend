@@ -13,15 +13,20 @@ def validate_fsdp_args(args):
     grpo_check = getattr(args, "fsdp_grpo_check", False)
     online_check = getattr(args, "fsdp_online_check", False)
     checkpoint_check = getattr(args, "fsdp_checkpoint_check", False)
-    if not args.fsdp_init_only and not model_check and not grpo_check and not online_check and not checkpoint_check:
-        raise ValueError("Choose --fsdp-init-only, --fsdp-model-check or --fsdp-grpo-check; online training is not implemented yet")
+    sync_train = getattr(args, "fsdp_sync_train", False)
+    if not args.fsdp_init_only and not model_check and not grpo_check and not online_check and not checkpoint_check and not sync_train:
+        raise ValueError("Unrestricted FSDP training is not implemented; choose a check mode or --fsdp-sync-train")
     if args.fsdp_init_report is None:
         raise ValueError("FSDP checks require --fsdp-init-report")
-    if model_check or grpo_check or online_check or checkpoint_check:
-        if args.actor_num_gpus_per_node != 2:
-            raise ValueError("--fsdp-model-check requires exactly two training devices")
+    if model_check or grpo_check or online_check or checkpoint_check or sync_train:
         if not args.hf_checkpoint or not (Path(args.hf_checkpoint) / "config.json").is_file():
             raise ValueError("--fsdp-model-check requires a local --hf-checkpoint containing config.json")
+    if model_check or grpo_check or online_check or checkpoint_check:
+        # Only the fixed acceptance fixtures pin two training devices; the
+        # production synchronous path sizes FSDP sharding from the runtime
+        # world size (fully_shard_parallel_size == world size).
+        if args.actor_num_gpus_per_node != 2:
+            raise ValueError("FSDP acceptance checks require exactly two training devices")
     executable = Path(args.fsdp_python_executable)
     if not executable.is_absolute() or not executable.is_file() or not os.access(executable, os.X_OK):
         raise ValueError("--fsdp-python-executable must name an absolute, executable Python path")
@@ -40,16 +45,18 @@ def validate_fsdp_args(args):
         "debug_rollout_only", "load", "save", "save_hf", "custom_config_path", "load_debug_rollout_data",
     ):
         if getattr(args, name, None):
+            if sync_train and name in ("load", "save"):
+                continue
             raise ValueError(f"--{name.replace('_', '-')} is not supported by the FSDP initialization stage")
     if args.rollout_data_transport != "object-store":
         raise ValueError("FSDP currently requires --rollout-data-transport object-store")
     if args.update_weight_mode != "full":
         raise ValueError("FSDP currently supports only full weight updates")
-    if grpo_check or online_check or checkpoint_check:
+    if grpo_check or online_check or checkpoint_check or sync_train:
         validate_grpo_args(args)
     checkpoint_save = getattr(args, "fsdp_checkpoint_save", None)
     checkpoint_load = getattr(args, "fsdp_checkpoint_load", None)
-    if checkpoint_save or checkpoint_load or checkpoint_check:
+    if (checkpoint_save or checkpoint_load or checkpoint_check) and not sync_train:
         if not checkpoint_check:
             raise ValueError("Trainer checkpoint save/load currently requires --fsdp-checkpoint-check")
         if not checkpoint_save:
@@ -62,24 +69,42 @@ def validate_fsdp_args(args):
             raise ValueError("Checkpoint fixture recomputes actor logprobs")
         if (args.rollout_batch_size, args.n_samples_per_prompt, args.global_batch_size, args.micro_batch_size) != (2, 4, 4, 2):
             raise ValueError("Checkpoint fixture requires batch sizes 2/4/4/2")
-    if online_check:
+    if online_check or sync_train:
         if args.update_weight_transport != "disk" or not args.update_weight_disk_dir:
             raise ValueError("FSDP online check requires disk weight transport and --update-weight-disk-dir")
         if not args.update_weight_disk_keep_files or args.flush_cache_interval != 1:
             raise ValueError("FSDP online check requires retained snapshots and flush-cache-interval=1")
-        if args.rollout_num_gpus != 2 or args.rollout_num_gpus_per_engine != 2 or args.num_gpus_per_node != 4:
-            raise ValueError("FSDP online check requires two training and two serving devices (one TP2 engine)")
-        if args.num_rollout != 2 or not args.prompt_data or args.debug_train_only:
+        if (not sync_train and args.num_rollout != 2) or not args.prompt_data or args.debug_train_only:
             raise ValueError("FSDP online check requires num-rollout=2, prompt-data and live serving")
         for name in ("rollout_external", "sglang_config", "update_weight_local_checkpoint_dir",
                      "custom_update_weight_post_write_path", "eval_interval", "save_interval", "ci_test",
                      "prefill_num_servers", "sglang_quantization", "use_rollout_logprobs"):
             if getattr(args, name, None):
+                if sync_train and name == "save_interval":
+                    continue
                 raise ValueError(f"{name} is not supported by the FSDP online check")
         if args.rollout_function_path != "slime.rollout.sglang_rollout.generate_rollout":
             raise ValueError("FSDP online check requires synchronous SGLang rollout")
         if args.rollout_top_k != -1 or args.sglang_dp_size != 1 or args.sglang_pp_size != 1:
-            raise ValueError("FSDP online check requires untruncated sampling and a single TP2 engine")
+            raise ValueError("FSDP online check requires untruncated sampling and a single TP engine")
+    if online_check:
+        if args.rollout_num_gpus != 2 or args.rollout_num_gpus_per_engine != 2 or args.num_gpus_per_node != 4:
+            raise ValueError("FSDP online check requires two training and two serving devices (one TP2 engine)")
+    if sync_train:
+        if not args.save or not args.save_interval or args.save_interval < 1 or not args.num_rollout or args.num_rollout < 1:
+            raise ValueError("FSDP synchronous training requires --save, positive --save-interval and --num-rollout")
+        if not Path(args.prompt_data).is_file():
+            raise ValueError("FSDP synchronous resume requires one local prompt-data file")
+        if args.data_source_path not in (None, "slime.data.data_source.RolloutDataSourceWithBuffer"):
+            raise ValueError("FSDP synchronous resume requires the built-in data source")
+        if args.over_sampling_batch_size not in (None, args.rollout_batch_size):
+            raise ValueError("FSDP synchronous resume requires over-sampling-batch-size=rollout-batch-size")
+        for name in ("partial_rollout", "dynamic_sampling_filter_path", "custom_generate_function_path",
+                     "custom_rm_path", "custom_rollout_function_path", "rollout_sample_filter_path", "buffer_filter_path",
+                     "rollout_sample_hook_path",
+                     "multimodal_keys", "use_critic", "no_load_optim", "no_load_rng", "no_save_optim", "no_save_rng"):
+            if getattr(args, name, None):
+                raise ValueError(f"{name} is not supported by FSDP synchronous resume")
 
 
 def validate_grpo_args(args):
@@ -125,6 +150,7 @@ def parse_fsdp_args(extra_args_provider):
     parser = extra_args_provider(argparse.ArgumentParser(allow_abbrev=False))
     parser.add_argument("--train-backend", choices=["fsdp"], default="fsdp")
     parser.add_argument("--fsdp-provider", choices=["fsdpturbo"], default="fsdpturbo")
+    parser.add_argument("--ckpt-step", type=int, help="Explicit saved rollout ID for synchronous resume")
     parser.add_argument("--fsdp-python-executable", required=True)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--fsdp-init-only", action="store_true")
@@ -136,6 +162,8 @@ def parse_fsdp_args(extra_args_provider):
                       help="Validate two real SGLang rollouts, GRPO updates and full disk weight synchronization")
     mode.add_argument("--fsdp-checkpoint-check", action="store_true",
                       help="Validate trainer save/restore and exact continuation using a fixed GRPO batch")
+    mode.add_argument("--fsdp-sync-train", action="store_true",
+                      help="Run Slime synchronous GRPO with joint trainer/data checkpoints and cold restart")
     parser.add_argument("--fsdp-checkpoint-save", type=Path,
                         help="Training checkpoint root, separate from HF inference snapshots")
     parser.add_argument("--fsdp-checkpoint-load", type=Path,
@@ -151,18 +179,26 @@ def parse_fsdp_args(extra_args_provider):
     parser.set_defaults(num_rollout=0, rollout_batch_size=2, n_samples_per_prompt=4,
                         global_batch_size=8, advantage_estimator="grpo", kl_loss_coef=0.0,
                         fp16=False, bf16=True)
-    if "--fsdp-online-check" in sys.argv:
+    if "--fsdp-online-check" in sys.argv or "--fsdp-sync-train" in sys.argv:
         from slime.backends.sglang_utils.arguments import add_sglang_arguments
 
         parser = add_sglang_arguments(parser)
     args = parser.parse_args()
+    if args.fsdp_sync_train and (args.fsdp_checkpoint_save or args.fsdp_checkpoint_load):
+        raise ValueError("Use --save/--load checkpoint roots with --fsdp-sync-train")
+    requested_start = args.start_rollout_id
     validate_fsdp_args(args)
     # The initialization check owns no rollout engines or checkpoint state.
-    args.debug_train_only = not args.fsdp_online_check
+    args.debug_train_only = not (args.fsdp_online_check or args.fsdp_sync_train)
     args, restore_plan = slime_validate_args(args)
-    if args.fsdp_online_check:
+    if args.fsdp_online_check or args.fsdp_sync_train:
         from slime.backends.sglang_utils.arguments import validate_args as validate_sglang_args
 
         validate_sglang_args(args)
     validate_fsdp_args(args)
+    if args.fsdp_sync_train:
+        from .resume import resolve
+
+        args.start_rollout_id = requested_start
+        resolve(args)
     return args, restore_plan
