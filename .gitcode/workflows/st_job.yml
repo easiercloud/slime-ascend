@@ -16,6 +16,8 @@ on:
 jobs:
   ST:
     name: ST
+    permissions:
+      repository: read
     select: selected_by_default
     runs-on: [self-hosted, slime_ascend, npu=8]
     container:
