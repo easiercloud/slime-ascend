@@ -1,9 +1,17 @@
-"""Dense, padded GRPO primitives independent of Megatron and FSDPTurbo imports."""
+"""Dense response policy loss for the FSDP backend."""
 
 import math
 
 import torch
 import torch.nn.functional as F
+
+from slime.utils.ppo_utils import (
+    compute_cispo_loss,
+    compute_gspo_kl,
+    compute_policy_loss,
+    get_grpo_returns,
+    get_pg_loss_type,
+)
 
 
 def validate_batch(data, vocab_size):
@@ -23,7 +31,7 @@ def validate_batch(data, vocab_size):
     for key in ("multimodal_train_inputs", "teacher_log_probs", "rollout_routed_experts",
                 "rollout_top_p_token_ids", "rollout_top_p_token_offsets"):
         if key in data:
-            raise ValueError(f"Unsupported GRPO payload: {key}")
+            raise ValueError(f"Unsupported FSDP policy payload: {key}")
     for i in range(n):
         tokens, mask = torch.as_tensor(data["tokens"][i]), torch.as_tensor(data["loss_masks"][i])
         length, response = data["total_lengths"][i], data["response_lengths"][i]
@@ -86,27 +94,40 @@ def response_log_probs(logits, input_ids, lengths, response_lengths, temperature
     return result
 
 
-def clipped_policy_loss(new, old, advantage, clip_low, clip_high, dual_clip=None):
-    """Eager PPO clip objective, matching slime.utils.ppo_utils without torch.compile."""
-    ratio = (new - old.detach()).exp()
+def clipped_policy_loss(new, old, advantage, clip_low, clip_high, dual_clip=None, *,
+                        sequence_mask=None, pg_loss_type="ppo"):
+    """Use Slime's token ratio or GSPO's masked ratio over the complete response."""
+    old = old.detach()
     advantage = torch.as_tensor(advantage, dtype=new.dtype, device=new.device).detach()
-    unclipped = -ratio * advantage
-    clipped = -ratio.clamp(1 - clip_low, 1 + clip_high) * advantage
-    loss = torch.maximum(unclipped, clipped)
-    if dual_clip is not None:
-        loss = torch.where(advantage < 0, torch.minimum(loss, -dual_clip * advantage), loss)
-    return loss, (clipped > unclipped).float(), old.detach() - new
+    if sequence_mask is None:
+        log_ratio = old - new
+    else:
+        log_ratio = compute_gspo_kl([new], [old], [new], [sequence_mask])
+    if pg_loss_type == "ppo":
+        loss, clipped = compute_policy_loss(log_ratio, advantage, clip_low, clip_high, dual_clip)
+    elif pg_loss_type == "cispo":
+        loss, clipped = compute_cispo_loss(log_ratio, new, advantage, clip_low, clip_high)
+    else:
+        raise ValueError(f"Unsupported FSDP policy loss type: {pg_loss_type}")
+    return loss, clipped, log_ratio
 
 
 def microbatch_loss(args, data, indices, new_log_probs, old_log_probs):
     """Sum each segment's share of its rollout mean; caller scales for DP/step."""
     loss = sum(log_probs.sum() * 0 for log_probs in new_log_probs)
     metrics = loss.detach().new_zeros(3)
-    for i, new in zip(indices, new_log_probs, strict=True):
+    pg_loss_type = get_pg_loss_type(args)
+    sequence_ratio = args.advantage_estimator == "gspo"
+    # BatchBuilder has normalized each reward over the complete prompt group.
+    rewards = loss.new_tensor([data["rewards"][i] for i in indices])
+    advantages = get_grpo_returns(rewards, new_log_probs)
+    for i, new, advantage in zip(indices, new_log_probs, advantages, strict=True):
         old = old_log_probs[i].to(device=new.device, dtype=torch.float32)
-        values, clipped, kl = clipped_policy_loss(new, old, data["rewards"][i], args.eps_clip,
-                                                 args.eps_clip_high, args.eps_clip_c)
         mask = torch.as_tensor(data["loss_masks"][i], device=new.device, dtype=torch.float32)
+        values, clipped, kl = clipped_policy_loss(
+            new, old, advantage, args.eps_clip, args.eps_clip_high, args.eps_clip_c,
+            sequence_mask=mask if sequence_ratio else None, pg_loss_type=pg_loss_type,
+        )
         denominator = max(float(data["rollout_mask_sums"][i]), 1.0)
         term = (values * mask).sum() / denominator
         loss = loss + term

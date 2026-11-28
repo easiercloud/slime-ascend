@@ -13,11 +13,11 @@ import torch
 import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
 from torch.distributed.checkpoint.state_dict import get_state_dict, set_state_dict
-from torch.distributed.fsdp import FSDPModule
 
 from slime.utils import accelerator
 from slime.utils.distributed_utils import get_gloo_group
 
+from .model import reshard_model
 
 FORMAT = "slime-fsdpturbo-training-v1"
 POLICY_FIELDS = ("lr", "fsdp_adam_beta1", "fsdp_adam_beta2", "fsdp_adam_eps",
@@ -71,6 +71,14 @@ def signature(trainer):
             "model_config": config, "policy": {key: getattr(trainer.args, key) for key in POLICY_FIELDS},
             "scheduler": "constant", "master_dtype": "float32", "compute_dtype": "bfloat16",
             "runtime": {name: importlib.metadata.version(name) for name in ("torch", "torch-npu", "transformers")}}
+    # Keep the previous default GRPO signature readable. Other objectives or
+    # explicit wrapping layouts change the restart contract.
+    if getattr(trainer.args, "advantage_estimator", "grpo") != "grpo":
+        value["policy"]["advantage_estimator"] = trainer.args.advantage_estimator
+    if getattr(trainer.args, "fsdp_wrap_modules", None):
+        value["parallelism"]["wrap_modules"] = trainer.args.fsdp_wrap_modules
+    if getattr(trainer.args, "fsdp_model_provider", None):
+        value["model_provider"] = trainer.args.fsdp_model_provider
     # HF configs can contain integer dictionary keys (id2label) and tuples.
     # Compare the same JSON representation before and after persistence.
     return json.loads(json.dumps(value, sort_keys=True))
@@ -121,9 +129,7 @@ class TrainingState:
 
 
 def reshard(trainer):
-    for module in trainer.model.modules():
-        if isinstance(module, FSDPModule):
-            module.reshard()
+    reshard_model(trainer.model)
 
 
 def save(trainer, directory, rollout_id, weight_version):

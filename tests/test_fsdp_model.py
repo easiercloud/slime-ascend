@@ -1,10 +1,14 @@
-"""Test masking and global-token normalization independently of FSDPTurbo."""
+"""Test local HF construction, FSDP wrap selection and fixed-oracle masking."""
+
+from fnmatch import fnmatchcase
+from types import SimpleNamespace
 
 import pytest
 import torch
 import torch.nn.functional as F
+from transformers import GPT2Config
 
-from slime.backends.fsdp_utils.model import load_model
+from slime.backends.fsdp_utils.model import _wrap_units, load_model, tied_embeddings
 from slime.backends.fsdp_utils.model_check import causal_loss_sum, globally_normalized_loss
 
 
@@ -35,7 +39,32 @@ def test_loading_requires_local_checkpoint(tmp_path):
         load_model(tmp_path, torch.float32)
 
 
-def test_loading_rejects_unvalidated_architecture(tmp_path):
-    (tmp_path / "config.json").write_text('{"model_type": "gpt2"}')
-    with pytest.raises(ValueError, match="Unsupported HuggingFace model type"):
-        load_model(tmp_path, torch.float32)
+def test_random_config_is_reproducible_and_loads_as_local_pretrained(tmp_path):
+    def match_pattern(pattern, name):
+        return fnmatchcase(name, pattern)
+
+    config = GPT2Config(vocab_size=17, n_embd=16, n_layer=2, n_head=2, bos_token_id=1, eos_token_id=2)
+    random_config = tmp_path / "tiny-gpt2.json"
+    config.to_json_file(random_config)
+    args = SimpleNamespace(fsdp_random_init=True, fsdp_model_config=random_config, seed=123)
+    rng = torch.random.get_rng_state()
+    master = load_model(args)
+    compute = load_model(args, torch.bfloat16)
+    assert torch.equal(rng, torch.random.get_rng_state())
+    assert tied_embeddings(master)
+    assert tied_embeddings(compute)
+    for a, b in zip(master.parameters(), compute.parameters(), strict=True):
+        torch.testing.assert_close(a.bfloat16(), b, rtol=0, atol=0)
+    assert _wrap_units(master) == ["transformer.h.0", "transformer.h.1"]
+    with pytest.raises(ValueError, match="split a shared parameter"):
+        _wrap_units(master, ["transformer.wte"], match=match_pattern)
+    with pytest.raises(ValueError, match="did not match a submodule"):
+        _wrap_units(master, ["does-not-exist"], match=match_pattern)
+    with pytest.raises(ValueError, match="Nested"):
+        _wrap_units(master, ["transformer.h.0*"], match=match_pattern)
+    checkpoint = tmp_path / "checkpoint"
+    master.save_pretrained(checkpoint)
+    restored = load_model(checkpoint, torch.float32)
+    assert tied_embeddings(restored)
+    for a, b in zip(master.parameters(), restored.parameters(), strict=True):
+        torch.testing.assert_close(a, b, rtol=0, atol=0)

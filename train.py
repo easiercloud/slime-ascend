@@ -15,7 +15,7 @@ def train(args, pgs, rollout_manager, num_rollout_per_epoch, restore_plan):
 
     actor_model, critic_model = create_training_models(args, pgs, rollout_manager)
     sync_report = None
-    if getattr(args, "fsdp_sync_train", False):
+    if getattr(args, "fsdp_sync_train", False) and getattr(args, "fsdp_init_report", None) is not None:
         from slime.backends.fsdp_utils.audit import SyncReport
 
         sync_report = SyncReport(args, actor_model)

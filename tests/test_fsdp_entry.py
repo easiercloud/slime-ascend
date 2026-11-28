@@ -2,6 +2,7 @@
 
 import importlib.abc
 import sys
+from types import ModuleType
 
 import pytest
 
@@ -92,3 +93,58 @@ def test_grpo_check_parser_and_rejections(cli, tmp_path, extra):
             parse_args()
     else:
         assert parse_args().fsdp_grpo_check
+
+
+@pytest.mark.parametrize(
+    "random_init,estimator,train_devices,rollout_devices,devices_per_engine",
+    [
+        (False, "gspo", 4, 2, 2),
+        (True, "cispo", 6, 4, 2),
+    ],
+)
+def test_sync_model_sources_and_topology(
+    monkeypatch, tmp_path, random_init, estimator, train_devices, rollout_devices, devices_per_engine
+):
+    # Exercise the driver's CLI wiring without importing the NPU serving runtime.
+    serving = ModuleType("slime.backends.sglang_utils.arguments")
+
+    def serving_args(parser):
+        parser.set_defaults(sglang_dp_size=1, sglang_pp_size=1, sglang_load_format="auto")
+        return parser
+
+    def validate_serving(args):
+        args.sglang_tp_size = args.rollout_num_gpus_per_engine
+
+    serving.add_sglang_arguments = serving_args
+    serving.validate_args = validate_serving
+    monkeypatch.setitem(sys.modules, serving.__name__, serving)
+    assets = tmp_path / "hf"
+    assets.mkdir()
+    config = assets / "config.json"
+    config.write_text('{"model_type": "llama"}')
+    prompts = tmp_path / "prompts.jsonl"
+    prompts.write_text('{"prompt": "hello"}\n')
+    argv = [
+        "train.py", "--train-backend", "fsdp", "--fsdp-sync-train",
+        "--actor-num-gpus-per-node", str(train_devices), "--num-gpus-per-node", str(train_devices + rollout_devices),
+        "--rollout-num-gpus", str(rollout_devices), "--rollout-num-gpus-per-engine", str(devices_per_engine),
+        "--rollout-batch-size", str(train_devices), "--global-batch-size", str(train_devices * 2),
+        "--save", str(tmp_path / "training"), "--save-interval", "1", "--num-rollout", "1",
+        "--prompt-data", str(prompts), "--update-weight-transport", "disk",
+        "--rollout-top-k", "-1", "--rollout-top-p", "1",
+        "--update-weight-disk-dir", str(tmp_path / "weights"), "--update-weight-disk-keep-files",
+        "--flush-cache-interval", "1", "--advantage-estimator", estimator,
+    ]
+    argv += ["--fsdp-random-init", "--fsdp-model-config", str(config)] if random_init else ["--hf-checkpoint", str(assets)]
+    if estimator == "cispo":
+        argv.extend(["--eps-clip", "1.0", "--eps-clip-high", "0.2"])
+    monkeypatch.setattr(sys, "argv", argv)
+    args, _ = parse_args(return_restore_plan=True)
+
+    assert args.fsdp_random_init == random_init
+    assert args.hf_checkpoint == str(assets)
+    assert args.sglang_load_format == ("dummy" if random_init else "auto")
+    assert args.advantage_estimator == estimator
+    assert args.actor_num_gpus_per_node == train_devices
+    assert args.rollout_num_gpus == rollout_devices
+    assert args.sglang_tp_size == devices_per_engine

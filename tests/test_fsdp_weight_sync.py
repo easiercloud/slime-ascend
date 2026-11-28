@@ -16,31 +16,47 @@ class Config:
         (path / "config.json").write_text('{"model_type":"qwen3","tie_word_embeddings":true}')
 
 
+class TiedModel(torch.nn.Module):
+    config = Config()
+
+    def __init__(self):
+        super().__init__()
+        self.input_embedding = torch.nn.Embedding(4, 3)
+        self.output_head = torch.nn.Linear(3, 4, bias=False)
+        self.output_head.weight = self.input_embedding.weight
+
+    def get_input_embeddings(self):
+        return self.input_embedding
+
+    def get_output_embeddings(self):
+        return self.output_head
+
+
 def test_export_preserves_tied_hf_names_without_alias(tmp_path):
     source = tmp_path / "source"
     source.mkdir()
     (source / "tokenizer.json").write_text('{}')
     tensor = torch.arange(12, dtype=torch.bfloat16).reshape(4, 3)
     target = tmp_path / "weights/v1"
-    state = {"model.embed_tokens.weight": tensor, "lm_head.weight": tensor}
-    result = write_snapshot(SimpleNamespace(config=Config()), state, source, target, 1, 0)
+    state = {"input_embedding.weight": tensor, "output_head.weight": tensor}
+    result = write_snapshot(TiedModel(), state, source, target, 1, 0)
     loaded = load_file(target / "model.safetensors")
     assert set(loaded) == set(state)
-    assert torch.equal(loaded["model.embed_tokens.weight"], loaded["lm_head.weight"])
-    assert loaded["lm_head.weight"].dtype == torch.bfloat16
+    assert torch.equal(loaded["input_embedding.weight"], loaded["output_head.weight"])
+    assert loaded["output_head.weight"].dtype == torch.bfloat16
     assert json.loads((target / "fsdp-publication.json").read_text()) == result
     assert not result["resumable_training_checkpoint"]
     assert not list(target.parent.glob(".v1-*"))
     with pytest.raises(FileExistsError):
-        write_snapshot(SimpleNamespace(config=Config()), state, source, target, 1, 0)
-    assert load_file(target / "model.safetensors")["lm_head.weight"].equal(tensor)
+        write_snapshot(TiedModel(), state, source, target, 1, 0)
+    assert load_file(target / "model.safetensors")["output_head.weight"].equal(tensor)
 
 
 def test_failed_export_never_publishes_partial_directory(tmp_path):
     target = tmp_path / "v1"
-    state = {"model.embed_tokens.weight": torch.zeros(2), "lm_head.weight": torch.ones(2)}
+    state = {"input_embedding.weight": torch.zeros(2), "output_head.weight": torch.ones(2)}
     with pytest.raises(ValueError, match="tied"):
-        write_snapshot(SimpleNamespace(config=Config()), state, tmp_path, target, 1, 0)
+        write_snapshot(TiedModel(), state, tmp_path, target, 1, 0)
     assert not target.exists()
     assert not list(tmp_path.glob(".v1-*"))
 

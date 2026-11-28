@@ -32,7 +32,7 @@ class FSDPTrainRayActor(TrainRayActor):
 
         self.provider = FSDPTurbo.__name__
         self.provider_config = FSDPTurboConfig.__name__
-        self.grpo_trainer = None
+        self.trainer = None
         self.grpo_observer = None
         self.weight_version = getattr(args, "update_weight_start_version", 0)
         self.train_parallel_config = {
@@ -41,10 +41,10 @@ class FSDPTrainRayActor(TrainRayActor):
         }
         if getattr(args, "fsdp_checkpoint_load", None):
             from .checkpoint import load
-            from .trainer import GRPOTrainer
+            from .trainer import FSDPTrainer
 
-            self.grpo_trainer = GRPOTrainer(args)
-            metadata = load(self.grpo_trainer, args.fsdp_checkpoint_load)
+            self.trainer = FSDPTrainer(args)
+            metadata = load(self.trainer, args.fsdp_checkpoint_load)
             self.weight_version = max(self.weight_version, metadata["weight_version"])
             return metadata["next_rollout_id"]
         return args.start_rollout_id
@@ -92,24 +92,24 @@ class FSDPTrainRayActor(TrainRayActor):
 
     def shutdown(self):
         """Destroy this actor's process groups before Ray releases its resources."""
-        self.grpo_trainer = self.grpo_observer = None
+        self.trainer = self.grpo_observer = None
         if dist.is_initialized():
             dist.destroy_process_group()
         set_gloo_group(None)
         return {"rank": self._rank, "distributed_initialized": dist.is_initialized()}
 
     def train(self, rollout_id, rollout_data_ref, external_data=None):
-        from slime.backends.fsdp_utils.trainer import GRPOTrainer
+        from slime.backends.fsdp_utils.trainer import FSDPTrainer
         from slime.utils.data import process_rollout_data
 
         if not (self.args.fsdp_grpo_check or self.args.fsdp_online_check or getattr(self.args, "fsdp_checkpoint_check", False) or getattr(self.args, "fsdp_sync_train", False)) or external_data is not None:
-            raise ValueError("FSDP train currently supports the fixed GRPO check without external data")
+            raise ValueError("FSDP training requires a supported training mode without critic or teacher data")
         data = process_rollout_data(rollout_data_ref, self._rank, self._world_size)
-        if self.grpo_trainer is None:
-            self.grpo_trainer = GRPOTrainer(self.args)
-        result = self.grpo_trainer.train_batch(rollout_id, data, self.grpo_observer)
+        if self.trainer is None:
+            self.trainer = FSDPTrainer(self.args)
+        result = self.trainer.train_batch(rollout_id, data, self.grpo_observer)
         if self.grpo_observer is not None:
-            result["validation"] = self.grpo_observer.report(self.grpo_trainer)
+            result["validation"] = self.grpo_observer.report(self.trainer)
             self.grpo_observer = None
         return result
 
@@ -124,32 +124,32 @@ class FSDPTrainRayActor(TrainRayActor):
     def save_model(self, rollout_id, force_sync=False):
         from .checkpoint import save
 
-        if not getattr(self.args, "fsdp_checkpoint_save", None) or self.grpo_trainer is None:
+        if not getattr(self.args, "fsdp_checkpoint_save", None) or self.trainer is None:
             raise ValueError("FSDP save requires --fsdp-checkpoint-save and an initialized trainer")
         # Writes are always synchronous; force_sync needs no separate behavior.
-        return save(self.grpo_trainer, self.args.fsdp_checkpoint_save, rollout_id, self.weight_version)
+        return save(self.trainer, self.args.fsdp_checkpoint_save, rollout_id, self.weight_version)
 
     def checkpoint_probe(self):
         from .checkpoint_check import state_probe
 
         if not getattr(self.args, "fsdp_checkpoint_check", False):
             raise ValueError("State probe requires --fsdp-checkpoint-check")
-        return state_probe(self.grpo_trainer, self.weight_version)
+        return state_probe(self.trainer, self.weight_version)
 
     def update_weights(self):
-        from slime.backends.fsdp_utils.trainer import GRPOTrainer
+        from slime.backends.fsdp_utils.trainer import FSDPTrainer
         from slime.backends.fsdp_utils.weight_sync import export_weights
 
         if not (self.args.fsdp_online_check or getattr(self.args, "fsdp_sync_train", False)):
             raise ValueError("Weight publication requires --fsdp-online-check")
-        if self.grpo_trainer is None:
-            self.grpo_trainer = GRPOTrainer(self.args)
-        report = export_weights(self.grpo_trainer, self.weight_version + 1)
+        if self.trainer is None:
+            self.trainer = FSDPTrainer(self.args)
+        report = export_weights(self.trainer, self.weight_version + 1)
         self.weight_version += 1
         return report
 
     def training_progress(self):
-        trainer = self.grpo_trainer
+        trainer = self.trainer
         return {"rank": self._rank, "pid": os.getpid(), "weight_version": self.weight_version,
                 "optimizer_steps": trainer.optimizer_steps if trainer else 0,
                 "last_rollout_id": trainer.last_rollout_id if trainer else None}

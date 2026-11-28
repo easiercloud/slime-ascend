@@ -1,16 +1,15 @@
-"""FSDPTurbo GRPO updates consuming Slime's existing rollout batch contract."""
+"""FSDPTurbo policy updates consuming Slime's rollout batch contract."""
 
 import math
 
 import torch
 import torch.distributed as dist
-from torch.distributed.fsdp import FSDPModule
 
 from slime.utils import accelerator
 from slime.utils.distributed_utils import get_gloo_group
 
-from .grpo import collate, microbatch_loss, response_log_probs, validate_batch
-from .model import load_model, wrap_model
+from .loss import collate, microbatch_loss, response_log_probs, validate_batch
+from .model import load_model, reshard_model, wrap_model
 
 
 def collective_validate(data, args, vocab_size):
@@ -25,7 +24,7 @@ def collective_validate(data, args, vocab_size):
     errors = [None] * dist.get_world_size()
     dist.all_gather_object(errors, error, group=get_gloo_group())
     if any(errors):
-        raise ValueError(f"Invalid distributed GRPO batch: {errors}")
+        raise ValueError(f"Invalid distributed policy batch: {errors}")
     plan = {key: data[key] for key in ("partition", "num_microbatches", "global_batch_sizes",
                                       "micro_batch_indices", "rollout_ids", "rollout_mask_sums", "rewards")}
     plan["mask_sums"] = [int(torch.as_tensor(mask).sum()) for mask in data["loss_masks"]]
@@ -39,12 +38,15 @@ def collective_validate(data, args, vocab_size):
         raise ValueError("Training ranks received overlapping sample partitions")
     offset = 0
     seen_rollouts = set()
+    require_complete_rollouts = args.advantage_estimator == "gspo"
     for count, global_size in zip(plan["num_microbatches"], plan["global_batch_sizes"], strict=True):
         totals, reported, rewards = {}, {}, {}
         for p in plans:
             for mb in p["micro_batch_indices"][offset:offset + count]:
                 for i in mb:
                     rid = p["rollout_ids"][i]
+                    if require_complete_rollouts and (rid in totals or rid in seen_rollouts):
+                        raise ValueError("GSPO requires complete responses; segmented rollouts are unsupported")
                     totals[rid] = totals.get(rid, 0) + p["mask_sums"][i]
                     denominator = float(p["rollout_mask_sums"][i])
                     if rid in reported and reported[rid] != denominator:
@@ -67,30 +69,28 @@ def make_optimizer(parameters, args):
 
 
 def clip_sharded_gradients(model, max_norm):
-    norm2 = torch.zeros((), device=accelerator.device())
-    for parameter in model.parameters():
-        if parameter.grad is None:
-            raise ValueError("GRPO backward left a parameter without a gradient")
-        norm2 += parameter.grad.to_local().float().square().sum()
-    # This backend fixes replica-DP=1; every unique shard contributes once.
-    dist.all_reduce(norm2)
-    norm = norm2.sqrt().item()
+    from fsdp_turbo.training.clip_grads import clip_grad_by_norm, compute_grad_norm
+
+    parameters = list(model.parameters())
+    if any(parameter.grad is None for parameter in parameters):
+        raise ValueError("Policy backward left a parameter without a gradient")
+    norm = compute_grad_norm(parameters)
     if not math.isfinite(norm):
-        raise ValueError("Nonfinite GRPO gradient norm; optimizer step cancelled")
-    scale = min(1.0, max_norm / (norm + 1e-6)) if max_norm > 0 else 1.0
-    for parameter in model.parameters():
-        parameter.grad.mul_(scale)
+        raise ValueError("Nonfinite policy gradient norm; optimizer step cancelled")
+    clip_grad_by_norm(parameters, max_norm, norm)
     return norm
 
 
-class GRPOTrainer:
+class FSDPTrainer:
     def __init__(self, args):
         from fsdp_turbo.utils.device import set_accelerator_compatible
 
-        set_accelerator_compatible()
+        backend = set_accelerator_compatible()
+        if accelerator.device_type() == "npu" and backend != "hccl":
+            raise RuntimeError("FSDPTurbo did not select the Ascend HCCL runtime")
         self.args = args
-        self.model = load_model(args.hf_checkpoint, torch.float32)
-        self.turbo = wrap_model(self.model, dist.get_world_size())
+        self.model = load_model(args)
+        self.turbo = wrap_model(self.model, dist.get_world_size(), args)
         self.optimizer = make_optimizer(self.model.parameters(), args)
         self.optimizer_steps = 0
         self.last_rollout_id = None
@@ -104,21 +104,21 @@ class GRPOTrainer:
     def train_batch(self, rollout_id, data, observer=None):
         args, world = self.args, dist.get_world_size()
         collective_validate(data, args, self.model.config.vocab_size)
-        self.turbo.train()
         # Freeze old-policy logprobs for the ENTIRE rollout before any updates.
-        if args.use_rollout_logprobs:
-            old = [torch.as_tensor(value).float().detach().clone() for value in data["rollout_log_probs"]]
-        else:
-            old = [None] * len(data["tokens"])
-            with torch.no_grad():
-                for indices in data["micro_batch_indices"]:
-                    for i, value in zip(indices, self._forward(data, indices), strict=True):
-                        old[i] = value.detach().cpu().clone()
-        # A no-grad forward can leave root parameters gathered. Return to FP32
-        # shards before inspecting master weights or starting the training pass.
-        for module in self.model.modules():
-            if isinstance(module, FSDPModule):
-                module.reshard()
+        try:
+            if args.use_rollout_logprobs:
+                old = [torch.as_tensor(value).float().detach().clone() for value in data["rollout_log_probs"]]
+            else:
+                old = [None] * len(data["tokens"])
+                self.turbo.eval()
+                with torch.no_grad():
+                    for indices in data["micro_batch_indices"]:
+                        for i, value in zip(indices, self._forward(data, indices), strict=True):
+                            old[i] = value.detach().cpu().clone()
+        finally:
+            self.turbo.train()
+            # A no-grad forward can leave root parameters gathered.
+            reshard_model(self.model)
         if observer is not None:
             observer.check_old(old)
         offset = 0
@@ -140,7 +140,7 @@ class GRPOTrainer:
             dist.all_reduce(metrics)
             metrics /= global_size
             if not torch.isfinite(metrics).all():
-                raise ValueError("Nonfinite GRPO metrics; optimizer step cancelled")
+                raise ValueError("Nonfinite policy metrics; optimizer step cancelled")
             if observer is not None:
                 observer.check_gradients(step, self.model)
             grad_norm = clip_sharded_gradients(self.model, args.clip_grad)

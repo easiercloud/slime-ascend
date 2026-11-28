@@ -8,11 +8,11 @@ from pathlib import Path
 
 import torch
 import torch.distributed as dist
-from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import DTensor
 
 from slime.utils.distributed_utils import get_gloo_group
 
+from .model import reshard_model, tied_embeddings
 
 def root_action(action):
     """Propagate rank-zero filesystem failures before the next model collective."""
@@ -40,13 +40,18 @@ def write_snapshot(model, state, source, destination, version, optimizer_steps):
     try:
         # Explicit cloning handles the tied embedding/head safetensors alias.
         state = {name: tensor.contiguous().clone() for name, tensor in state.items()}
-        if model.config.tie_word_embeddings:
-            if not torch.equal(state["model.embed_tokens.weight"], state["lm_head.weight"]):
+        if getattr(model.config, "tie_word_embeddings", False):
+            if not tied_embeddings(model):
+                raise ValueError("Model lost its tied input and output embeddings")
+            shared = model.get_input_embeddings().weight
+            names = [name for name, parameter in model.named_parameters(remove_duplicate=False) if parameter is shared]
+            if not names or any(not torch.equal(state[names[0]], state[name]) for name in names[1:]):
                 raise ValueError("Export lost tied embedding/head equality")
         save_file(state, str(temporary / "model.safetensors"), metadata={"format": "pt"})
         model.config.save_pretrained(temporary)
         for name in ("tokenizer.json", "tokenizer_config.json", "special_tokens_map.json",
-                     "generation_config.json", "vocab.json", "merges.txt", "chat_template.jinja"):
+                     "generation_config.json", "vocab.json", "merges.txt", "chat_template.jinja",
+                     "tokenizer.model", "spiece.model", "added_tokens.json"):
             path = Path(source) / name
             if path.is_file():
                 shutil.copyfile(path, temporary / name)
@@ -68,16 +73,15 @@ def export_weights(trainer, version):
     model, args = trainer.model, trainer.args
     target = Path(args.update_weight_disk_dir) / f"weight_v{version:06d}"
     root_action(lambda: _check_destination(target))
-    for module in model.modules():
-        if isinstance(module, FSDPModule):
-            module.reshard()
+    reshard_model(model)
     state = {}
     # All ranks take part in each gather. Only rank zero retains CPU tensors.
     # Keep HF names unchanged, as in Miles' FSDP HF weight iterator.
     for name, value in model.state_dict().items():
         full = value.full_tensor() if isinstance(value, DTensor) else value
         if dist.get_rank() == 0:
-            state[name] = full.to(dtype=torch.bfloat16, device="cpu").clone()
+            dtype = torch.bfloat16 if full.is_floating_point() else full.dtype
+            state[name] = full.to(dtype=dtype, device="cpu").clone()
         del full
     return root_action(lambda: write_snapshot(model, state, args.hf_checkpoint, target,
                                               version, trainer.optimizer_steps))

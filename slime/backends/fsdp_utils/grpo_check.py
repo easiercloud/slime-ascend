@@ -43,8 +43,8 @@ class GRPOOracle:
         self.rank, self.world = dist.get_rank(), dist.get_world_size()
         self.device = torch.device(accelerator.device_type(), accelerator.current_device())
         print(f"[grpo-check rank={self.rank}] independent unsharded reference", flush=True)
-        self.reference = load_model(args.hf_checkpoint, torch.bfloat16).to(self.device)
-        self.master = load_model(args.hf_checkpoint, torch.float32).to(self.device)
+        self.reference = load_model(args, torch.bfloat16).to(self.device)
+        self.master = load_model(args, torch.float32).to(self.device)
         self.optimizer = torch.optim.AdamW(self.master.parameters(), lr=args.lr,
                                           betas=(args.fsdp_adam_beta1, args.fsdp_adam_beta2),
                                           eps=args.fsdp_adam_eps, weight_decay=args.fsdp_weight_decay, foreach=False)

@@ -55,7 +55,7 @@ def run_initialization_check(args):
                   "ranks": ranks, "serving_environment": serving_state, "shutdown": shutdown}
         if models is not None:
             result.update(passed=all(item["passed"] for item in models),
-                          scope="Qwen3 masked CE forward/backward/AdamW validation; no GRPO or generation",
+                          scope="Causal LM masked CE forward/backward/AdamW validation",
                           models=models)
         if grpo is not None:
             result.update(passed=all(item["validation"]["passed"] for item in grpo["ranks"]),

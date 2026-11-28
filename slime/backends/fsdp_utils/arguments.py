@@ -16,10 +16,14 @@ def validate_fsdp_args(args):
     sync_train = getattr(args, "fsdp_sync_train", False)
     if not args.fsdp_init_only and not model_check and not grpo_check and not online_check and not checkpoint_check and not sync_train:
         raise ValueError("Unrestricted FSDP training is not implemented; choose a check mode or --fsdp-sync-train")
-    if args.fsdp_init_report is None:
+    if not sync_train and args.fsdp_init_report is None:
         raise ValueError("FSDP checks require --fsdp-init-report")
     if model_check or grpo_check or online_check or checkpoint_check or sync_train:
-        if not args.hf_checkpoint or not (Path(args.hf_checkpoint) / "config.json").is_file():
+        if getattr(args, "fsdp_random_init", False):
+            config = getattr(args, "fsdp_model_config", None)
+            if not config or not Path(config).is_file():
+                raise ValueError("Random initialization requires --fsdp-model-config")
+        elif not args.hf_checkpoint or not (Path(args.hf_checkpoint) / "config.json").is_file():
             raise ValueError("--fsdp-model-check requires a local --hf-checkpoint containing config.json")
     if model_check or grpo_check or online_check or checkpoint_check:
         # Only the fixed acceptance fixtures pin two training devices; the
@@ -36,8 +40,8 @@ def validate_fsdp_args(args):
         raise ValueError("--num-gpus-per-node must cover the training devices")
     if args.distributed_timeout_minutes <= 0:
         raise ValueError("--distributed-timeout-minutes must be positive")
-    if args.advantage_estimator != "grpo":
-        raise ValueError("FSDP currently supports only --advantage-estimator grpo")
+    if (grpo_check or checkpoint_check) and args.advantage_estimator != "grpo":
+        raise ValueError("The fixed GRPO and checkpoint fixtures require --advantage-estimator grpo")
     for name in (
         "colocate", "offload", "offload_train", "offload_rollout", "release_train",
         "use_opd", "use_kl_loss", "kl_coef", "kl_loss_coef", "ref_load", "megatron_config_path",
@@ -53,7 +57,7 @@ def validate_fsdp_args(args):
     if args.update_weight_mode != "full":
         raise ValueError("FSDP currently supports only full weight updates")
     if grpo_check or online_check or checkpoint_check or sync_train:
-        validate_grpo_args(args)
+        validate_policy_args(args)
     checkpoint_save = getattr(args, "fsdp_checkpoint_save", None)
     checkpoint_load = getattr(args, "fsdp_checkpoint_load", None)
     if (checkpoint_save or checkpoint_load or checkpoint_check) and not sync_train:
@@ -86,7 +90,11 @@ def validate_fsdp_args(args):
         if args.rollout_function_path != "slime.rollout.sglang_rollout.generate_rollout":
             raise ValueError("FSDP online check requires synchronous SGLang rollout")
         if args.rollout_top_k != -1 or args.sglang_dp_size != 1 or args.sglang_pp_size != 1:
-            raise ValueError("FSDP online check requires untruncated sampling and a single TP engine")
+            raise ValueError("FSDP online training requires untruncated sampling and TP-only serving")
+        serving = args.rollout_num_gpus
+        per_engine = args.rollout_num_gpus_per_engine
+        if not serving or per_engine < 1 or serving % per_engine:
+            raise ValueError("FSDP serving requires a positive number of devices divisible by --rollout-num-gpus-per-engine")
     if online_check:
         if args.rollout_num_gpus != 2 or args.rollout_num_gpus_per_engine != 2 or args.num_gpus_per_node != 4:
             raise ValueError("FSDP online check requires two training and two serving devices (one TP2 engine)")
@@ -107,7 +115,9 @@ def validate_fsdp_args(args):
                 raise ValueError(f"{name} is not supported by FSDP synchronous resume")
 
 
-def validate_grpo_args(args):
+def validate_policy_args(args):
+    from slime.utils.ppo_utils import get_pg_loss_type
+
     for name in (
         "entropy_coef", "normalize_advantages", "calculate_per_token_loss", "use_tis",
         "use_opsm", "get_mismatch_metrics", "use_score_centering", "use_dynamic_batch_size",
@@ -117,9 +127,11 @@ def validate_grpo_args(args):
         "custom_reward_post_process_path", "custom_convert_samples_to_train_data_path",
     ):
         if getattr(args, name, None):
-            raise ValueError(f"--{name.replace('_', '-')} is not supported by the FSDP GRPO stage")
-    if args.loss_type != "policy_loss" or getattr(args, "pg_loss_type", None) not in (None, "ppo"):
-        raise ValueError("FSDP GRPO requires the PPO-clipped policy_loss objective")
+            raise ValueError(f"--{name.replace('_', '-')} is not supported by the FSDP policy trainer")
+    estimator = args.advantage_estimator
+    expected = {"grpo": "ppo", "gspo": "ppo", "cispo": "cispo"}
+    if estimator not in expected or args.loss_type != "policy_loss" or get_pg_loss_type(args) != expected[estimator]:
+        raise ValueError("FSDP policy_loss supports GRPO, GSPO and CISPO with their Slime policy objectives")
     if not args.compute_advantages_and_returns or not args.rewards_normalization:
         raise ValueError("FSDP GRPO requires BatchBuilder reward normalization and advantage computation")
     if args.rollout_top_p != 1.0:
@@ -132,7 +144,7 @@ def validate_grpo_args(args):
         value = getattr(args, name)
         if not math.isfinite(value) or value < 0:
             raise ValueError(f"{name} must be finite and nonnegative")
-    if args.eps_clip > 1:
+    if estimator != "cispo" and args.eps_clip > 1:
         raise ValueError("eps_clip must not exceed 1")
     if args.eps_clip_high is not None and (not math.isfinite(args.eps_clip_high) or args.eps_clip_high < 0):
         raise ValueError("eps_clip_high must be finite and nonnegative")
@@ -151,11 +163,17 @@ def parse_fsdp_args(extra_args_provider):
     parser.add_argument("--train-backend", choices=["fsdp"], default="fsdp")
     parser.add_argument("--fsdp-provider", choices=["fsdpturbo"], default="fsdpturbo")
     parser.add_argument("--ckpt-step", type=int, help="Explicit saved rollout ID for synchronous resume")
-    parser.add_argument("--fsdp-python-executable", required=True)
+    parser.add_argument("--fsdp-python-executable", default=sys.executable)
+    parser.add_argument("--fsdp-random-init", action="store_true",
+                        help="Create initial parameters from --fsdp-model-config instead of loading HF weights")
+    parser.add_argument("--fsdp-model-config", type=Path,
+                        help="Local HF model JSON or its directory for random initialization")
+    parser.add_argument("--fsdp-model-provider", help="Import path of a custom FSDP model provider")
+    parser.add_argument("--fsdp-wrap-modules", nargs="+", help="FSDPTurbo module paths to shard separately")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--fsdp-init-only", action="store_true")
     mode.add_argument("--fsdp-model-check", action="store_true",
-                      help="Validate Qwen3 loading, sharding, backward and a fixed AdamW step; no GRPO")
+                      help="Validate causal LM initialization, sharding, backward and a fixed AdamW step")
     mode.add_argument("--fsdp-grpo-check", action="store_true",
                       help="Validate two GRPO updates through BatchBuilder and actor.train on a fixed fixture")
     mode.add_argument("--fsdp-online-check", action="store_true",
@@ -163,7 +181,7 @@ def parse_fsdp_args(extra_args_provider):
     mode.add_argument("--fsdp-checkpoint-check", action="store_true",
                       help="Validate trainer save/restore and exact continuation using a fixed GRPO batch")
     mode.add_argument("--fsdp-sync-train", action="store_true",
-                      help="Run Slime synchronous GRPO with joint trainer/data checkpoints and cold restart")
+                      help="Run Slime synchronous policy training with joint trainer/data checkpoints")
     parser.add_argument("--fsdp-checkpoint-save", type=Path,
                         help="Training checkpoint root, separate from HF inference snapshots")
     parser.add_argument("--fsdp-checkpoint-load", type=Path,
@@ -184,6 +202,13 @@ def parse_fsdp_args(extra_args_provider):
 
         parser = add_sglang_arguments(parser)
     args = parser.parse_args()
+    if args.fsdp_model_provider and args.custom_model_provider_path and args.fsdp_model_provider != args.custom_model_provider_path:
+        raise ValueError("Select one FSDP model provider")
+    args.fsdp_model_provider = args.fsdp_model_provider or args.custom_model_provider_path
+    if args.fsdp_random_init:
+        configure_random_source(args)
+    elif args.fsdp_model_config is not None:
+        raise ValueError("--fsdp-model-config is used with --fsdp-random-init")
     if args.fsdp_sync_train and (args.fsdp_checkpoint_save or args.fsdp_checkpoint_load):
         raise ValueError("Use --save/--load checkpoint roots with --fsdp-sync-train")
     requested_start = args.start_rollout_id
@@ -202,3 +227,21 @@ def parse_fsdp_args(extra_args_provider):
         args.start_rollout_id = requested_start
         resolve(args)
     return args, restore_plan
+
+
+def configure_random_source(args):
+    if args.fsdp_model_config is None:
+        raise ValueError("--fsdp-random-init requires --fsdp-model-config")
+    config = args.fsdp_model_config.expanduser().resolve()
+    if config.is_dir():
+        config /= "config.json"
+    if not config.is_file():
+        raise ValueError(f"Missing HF model configuration: {config}")
+    args.fsdp_model_config = config
+    if args.fsdp_online_check or args.fsdp_sync_train:
+        # Slime creates SGLang engines before the trainer's initial publication.
+        # Dummy initialization needs only matching config/tokenizer assets.
+        if config.name != "config.json" or (args.hf_checkpoint and Path(args.hf_checkpoint).resolve() != config.parent):
+            raise ValueError("Online random initialization needs config.json in the local HF tokenizer asset directory")
+        args.hf_checkpoint = str(config.parent)
+        args.sglang_load_format = "dummy"

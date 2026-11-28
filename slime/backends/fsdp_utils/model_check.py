@@ -41,10 +41,10 @@ class Comparison:
                 "reference_norm": math.sqrt(self.reference2), "actual_norm": math.sqrt(self.actual2)}
 
 
-def fixed_batch(rank, device):
+def fixed_batch(rank, device, vocab_size):
     # Reproducible in-vocabulary IDs, distinct samples and unequal valid lengths.
     length = (23, 32)[rank]
-    ids = ((torch.arange(32, device=device) * 37 + 100 + rank * 53) % 10000).unsqueeze(0)
+    ids = ((torch.arange(32, device=device) * 37 + 100 + rank * 53) % min(vocab_size, 10000)).unsqueeze(0)
     mask = (torch.arange(32, device=device) < length).unsqueeze(0)
     ids = ids.masked_fill(~mask, 0)
     return ids, mask.long()
@@ -80,14 +80,14 @@ def check_model(args):
         raise ValueError("The fixed model oracle requires two ranks")
     torch.manual_seed(1234)
     device = torch.device(accelerator.device_type(), accelerator.current_device())
-    ids, mask = fixed_batch(rank, device)
+    print(f"[model-check rank={rank}] loading unsharded reference", flush=True)
+    reference = load_model(args, torch.bfloat16).to(device)
+    # The fixture compares one deterministic operation in evaluation mode.
+    reference.eval()
+    ids, mask = fixed_batch(rank, device, reference.config.vocab_size)
     count = (mask[:, 1:] * mask[:, :-1]).sum()
     dist.all_reduce(count)
     total_tokens = int(count.item())
-    print(f"[model-check rank={rank}] loading unsharded reference", flush=True)
-    reference = load_model(args.hf_checkpoint, torch.bfloat16).to(device)
-    if reference.config.attention_dropout != 0:
-        raise ValueError("Deterministic model validation requires attention_dropout=0")
     ref_logits = reference(input_ids=ids, attention_mask=mask, use_cache=False).logits
     ref_sum, _ = causal_loss_sum(ref_logits, ids, mask)
     globally_normalized_loss(ref_sum, total_tokens, world).backward()
@@ -105,9 +105,15 @@ def check_model(args):
         reference_grads[name] = grad.cpu()
         parameter.grad = None
     reference.to(device="cpu", dtype=torch.float32)
-    initial = {name: parameter.detach().clone() for name, parameter in reference.named_parameters()}
-    for name, parameter in reference.named_parameters():
-        parameter.grad = reference_grads[name]
+    # AdamW applies BF16-compute gradients to the independent original FP32
+    # weights. Recovering the master by upcasting BF16 would lose init bits.
+    reference_master = load_model(args, torch.float32)
+    initial = {name: parameter.detach().clone() for name, parameter in reference_master.named_parameters()}
+    del reference_master
+    with torch.no_grad():
+        for name, parameter in reference.named_parameters():
+            parameter.copy_(initial[name])
+            parameter.grad = reference_grads[name]
     # FP64 accumulation keeps the CPU oracle accurate for the large embedding.
     ref_norm = math.sqrt(sum(grad.square().sum(dtype=torch.float64).item()
                              for grad in reference_grads.values()))
@@ -121,8 +127,9 @@ def check_model(args):
     del ref_optimizer
     gc.collect()
     print(f"[model-check rank={rank}] loading FP32 master weights and wrapping FSDP", flush=True)
-    model = load_model(args.hf_checkpoint, torch.float32)
-    turbo = wrap_model(model, world)
+    model = load_model(args, torch.float32)
+    turbo = wrap_model(model, world, args)
+    turbo.eval()
     parameters = dict(model.named_parameters())
     if set(parameters) != set(initial):
         raise ValueError("Wrapping changed unique parameter names")
@@ -181,8 +188,8 @@ def check_model(args):
     checks = {
         "initial_exact": metrics["initial_weights"]["max_abs"] == 0,
         "half_parameter_storage": local_numel * world == global_numel,
-        "decoder_and_root_units": units == model.config.num_hidden_layers + 1,
-        "tied_embeddings": not model.config.tie_word_embeddings or tied,
+        "decoder_and_root_units": units == len(turbo.config.distributed.fsdp_plan.apply_modules) + 1,
+        "tied_embeddings": not getattr(model.config, "tie_word_embeddings", False) or tied,
         "fp32_master_and_gradients": all(p.dtype == p.grad.dtype == torch.float32 for p in parameters.values()),
         "optimizer_states_sharded": optimizer_sharded and len(optimizer.state) == len(parameters),
         "logits": metrics["logits"]["relative_l2"] <= limits["logits_relative_l2"],
