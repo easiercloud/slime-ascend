@@ -10,6 +10,7 @@ from slime.utils.distributed_utils import get_gloo_group
 
 from .loss import collate, microbatch_loss, response_log_probs, validate_batch
 from .model import load_model, reshard_model, wrap_model
+from .optimizer import make_optimizer
 
 
 def collective_validate(data, args, vocab_size):
@@ -62,16 +63,10 @@ def collective_validate(data, args, vocab_size):
         offset += count
 
 
-def make_optimizer(parameters, args):
-    return torch.optim.AdamW(parameters, lr=args.lr,
-                             betas=(args.fsdp_adam_beta1, args.fsdp_adam_beta2),
-                             eps=args.fsdp_adam_eps, weight_decay=args.fsdp_weight_decay, foreach=False)
-
-
 def clip_sharded_gradients(model, max_norm):
     from fsdp_turbo.training.clip_grads import clip_grad_by_norm, compute_grad_norm
 
-    parameters = list(model.parameters())
+    parameters = [parameter for parameter in model.parameters() if parameter.requires_grad]
     if any(parameter.grad is None for parameter in parameters):
         raise ValueError("Policy backward left a parameter without a gradient")
     norm = compute_grad_norm(parameters)
@@ -91,7 +86,7 @@ class FSDPTrainer:
         self.args = args
         self.model = load_model(args)
         self.turbo = wrap_model(self.model, dist.get_world_size(), args)
-        self.optimizer = make_optimizer(self.model.parameters(), args)
+        self.optimizer = make_optimizer(self.model, args)
         self.optimizer_steps = 0
         self.last_rollout_id = None
 
@@ -148,7 +143,7 @@ class FSDPTrainer:
             self.optimizer_steps += 1
             report = {"step": self.optimizer_steps, "loss": metrics[0].item(),
                       "pg_clipfrac": metrics[1].item(), "ppo_kl": metrics[2].item(),
-                      "grad_norm": grad_norm, "lr": args.lr, "global_rollouts": global_size,
+                      "grad_norm": grad_norm, "lr": self.optimizer.param_groups[0]["lr"], "global_rollouts": global_size,
                       "microbatches_per_rank": count}
             if observer is not None:
                 observer.check_update(step, self.model, report)

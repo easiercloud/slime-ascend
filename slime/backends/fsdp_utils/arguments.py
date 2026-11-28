@@ -1,6 +1,7 @@
 """Parse FSDP configuration without importing the Megatron stack."""
 
 import argparse
+import json
 import math
 import os
 import sys
@@ -9,6 +10,17 @@ from pathlib import Path
 
 def validate_fsdp_args(args):
     """Reject features that have not yet been integrated with this backend."""
+    from .optimizer import optimizer_config
+
+    optimizer = optimizer_config(args)
+    if not isinstance(optimizer["kwargs"], dict):
+        raise ValueError("--fsdp-optimizer-kwargs must be a JSON object")
+    if set(optimizer["kwargs"]) & {"params", "lr", "weight_decay"}:
+        raise ValueError("Set optimizer parameters, lr and weight decay through Slime options or parameter groups")
+    if any(getattr(args, name, False) for name in ("fsdp_model_check", "fsdp_grpo_check", "fsdp_checkpoint_check")):
+        if optimizer != {"type": "AdamW", "kwargs": {}, "param_groups": None, "provider": None}:
+            raise ValueError("Fixed acceptance fixtures require the default AdamW optimizer configuration")
+
     model_check = getattr(args, "fsdp_model_check", False)
     grpo_check = getattr(args, "fsdp_grpo_check", False)
     online_check = getattr(args, "fsdp_online_check", False)
@@ -117,7 +129,6 @@ def validate_fsdp_args(args):
 
 def validate_policy_args(args):
     from slime.utils.ppo_utils import get_pg_loss_type
-
     for name in (
         "entropy_coef", "normalize_advantages", "calculate_per_token_loss", "use_tis",
         "use_opsm", "get_mismatch_metrics", "use_score_centering", "use_dynamic_batch_size",
@@ -186,6 +197,14 @@ def parse_fsdp_args(extra_args_provider):
                         help="Training checkpoint root, separate from HF inference snapshots")
     parser.add_argument("--fsdp-checkpoint-load", type=Path,
                         help="Explicit committed iter directory; always restores optimizer and per-rank RNG")
+    parser.add_argument("--fsdp-optimizer-type", default="AdamW",
+                        help="Optimizer source passed to FSDPTurbo OptimizerFactory (torch.optim or registered name)")
+    parser.add_argument("--fsdp-optimizer-kwargs", type=json.loads, default=None,
+                        help="JSON constructor kwargs overriding optimizer-specific defaults; Slime owns lr and groups")
+    parser.add_argument("--fsdp-optimizer-param-groups",
+                        help="Optional function(model, args) returning torch optimizer parameter groups")
+    parser.add_argument("--fsdp-optimizer-provider",
+                        help="Optional constructor(param_groups, **kwargs) passed to Turbo as custom_fn")
     parser.add_argument("--fsdp-adam-beta1", type=float, default=0.9)
     parser.add_argument("--fsdp-adam-beta2", type=float, default=0.999)
     parser.add_argument("--fsdp-adam-eps", type=float, default=1e-6)

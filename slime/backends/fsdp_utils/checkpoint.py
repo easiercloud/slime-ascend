@@ -18,6 +18,7 @@ from slime.utils import accelerator
 from slime.utils.distributed_utils import get_gloo_group
 
 from .model import reshard_model
+from .optimizer import optimizer_config, optimizer_signature
 
 FORMAT = "slime-fsdpturbo-training-v1"
 POLICY_FIELDS = ("lr", "fsdp_adam_beta1", "fsdp_adam_beta2", "fsdp_adam_eps",
@@ -79,6 +80,9 @@ def signature(trainer):
         value["parallelism"]["wrap_modules"] = trainer.args.fsdp_wrap_modules
     if getattr(trainer.args, "fsdp_model_provider", None):
         value["model_provider"] = trainer.args.fsdp_model_provider
+    optimizer = optimizer_config(trainer.args)
+    if optimizer != {"type": "AdamW", "kwargs": {}, "param_groups": None, "provider": None}:
+        value["optimizer"] = optimizer
     # HF configs can contain integer dictionary keys (id2label) and tuples.
     # Compare the same JSON representation before and after persistence.
     return json.loads(json.dumps(value, sort_keys=True))
@@ -138,6 +142,7 @@ def save(trainer, directory, rollout_id, weight_version):
             raise ValueError("Save requires a completed training rollout boundary")
         return {"format": FORMAT, "signature": signature(trainer), "rollout_id": rollout_id,
                 "next_rollout_id": rollout_id + 1, "optimizer_steps": trainer.optimizer_steps,
+                "optimizer": optimizer_signature(trainer.model, trainer.optimizer),
                 "weight_version": weight_version, "scope": "trainer only; no rollout source or serving state"}
 
     metadata = collective_action(boundary)
@@ -192,12 +197,19 @@ def load(trainer, directory):
     # Hash validation happens on rank zero before any DCP model collectives.
     metadata = root_action(lambda: validate_manifest(directory, signature(trainer)))
     collective_action(lambda: _validate_signature(metadata, signature(trainer)))
+    expected_optimizer = optimizer_signature(trainer.model, trainer.optimizer)
+    if "optimizer" in metadata:
+        collective_action(lambda: _validate_optimizer_signature(metadata["optimizer"], expected_optimizer))
     rng = collective_action(lambda: torch.load(Path(directory) / f"rng-rank-{dist.get_rank()}.pt",
                                               map_location="cpu", weights_only=True))
     dcp.load({"training": TrainingState(trainer)}, checkpoint_id=str(Path(directory) / "state"))
     trainer.optimizer_steps = metadata["optimizer_steps"]
     trainer.last_rollout_id = metadata["rollout_id"]
-    collective_action(lambda: _validate_optimizer(trainer))
+    if "optimizer" in metadata:
+        collective_action(lambda: _validate_optimizer_signature(
+            optimizer_signature(trainer.model, trainer.optimizer), expected_optimizer))
+    else:
+        collective_action(lambda: _validate_legacy_adam(trainer))
     collective_action(lambda: restore_rng(rng))
     return metadata
 
@@ -207,8 +219,14 @@ def _validate_signature(metadata, expected):
         raise ValueError("Training ranks disagree on checkpoint configuration")
 
 
-def _validate_optimizer(trainer):
-    params = list(trainer.model.parameters())
+def _validate_optimizer_signature(actual, expected):
+    if actual != expected:
+        raise ValueError("Optimizer class, parameter groups or settings differ from the checkpoint")
+
+
+def _validate_legacy_adam(trainer):
+    """Read checkpoints created before generic optimizer metadata was introduced."""
+    params = [parameter for parameter in trainer.model.parameters() if parameter.requires_grad]
     if len(trainer.optimizer.state) != len(params):
         raise ValueError("Incomplete optimizer state")
     for parameter in params:
