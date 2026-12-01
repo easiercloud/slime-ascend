@@ -28,6 +28,7 @@ def run_online_check(args, restore_plan):
     from slime.observability.logging_utils import finish_tracking, init_tracking
     from slime.ray.placement_group import create_rollout_manager, create_training_models
     from slime.utils.data import process_rollout_data
+    from .test_actor import AcceptanceFSDPActor
 
     startup = group = None
     result = {"passed": False, "scope": "Qwen3 FSDPTurbo two-rollout GRPO and full disk publication",
@@ -38,7 +39,7 @@ def run_online_check(args, restore_plan):
         init_tracking(args)
         startup = create_rollout_manager(args, restore_plan=restore_plan)
         args, manager = startup.args, startup.manager
-        group, critic = create_training_models(args, startup.placements, manager)
+        group, critic = create_training_models(args, startup.placements, manager, actor_cls=AcceptanceFSDPActor)
         assert critic is None
         result["runtime"] = ray.get([actor.check_runtime.remote() for actor in group._actor_handlers], timeout=120)
         assert all(not item["forbidden_imports"] and not item["imports_before_provider"] for item in result["runtime"])

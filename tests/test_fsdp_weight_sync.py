@@ -100,21 +100,16 @@ def test_sglang_version_fallback_only_for_missing_endpoint(monkeypatch, status):
         assert calls[-1] == ("http://127.0.0.1:1234/model_info", 5)
 
 
-def test_online_parser_registers_serving_without_megatron(monkeypatch, tmp_path):
+def test_sync_parser_registers_serving_without_megatron(monkeypatch, tmp_path):
     import sys
+    from test_fsdp_entry import make_sync_cli
     from slime.utils.arguments import parse_args
 
-    (tmp_path / "config.json").write_text('{"model_type":"qwen3"}')
-    monkeypatch.setattr(sys, "argv", ["train.py", "--train-backend", "fsdp", "--fsdp-online-check",
-        "--fsdp-python-executable", sys.executable, "--fsdp-init-report", str(tmp_path / "report.json"),
-        "--hf-checkpoint", str(tmp_path), "--actor-num-gpus-per-node", "2", "--num-gpus-per-node", "4",
-        "--rollout-num-gpus", "2", "--rollout-num-gpus-per-engine", "2", "--num-rollout", "2", "--rollout-batch-size", "2",
-        "--prompt-data", str(tmp_path / "qa.jsonl"), "--update-weight-transport", "disk",
-        "--update-weight-disk-dir", str(tmp_path / "weights"), "--update-weight-disk-keep-files",
-        "--sglang-device", "npu", "--sglang-attention-backend", "ascend"])
+    argv = make_sync_cli(monkeypatch, tmp_path)
+    argv.extend(["--sglang-device", "npu", "--sglang-attention-backend", "ascend"])
     before = set(sys.modules)
     args = parse_args()
-    assert args.fsdp_online_check and not args.debug_train_only
+    assert args.fsdp_sync_train and not args.debug_train_only
     assert args.bf16 and not args.fp16 and args.sglang_tp_size == 2
     assert args.sglang_device == "npu" and args.sglang_attention_backend == "ascend"
     assert not any(name.split('.')[0] in {"megatron", "megatron_adaptor"} for name in set(sys.modules) - before)

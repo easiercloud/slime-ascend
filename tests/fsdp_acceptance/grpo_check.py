@@ -13,7 +13,7 @@ import torch.distributed as dist
 from torch.distributed.tensor import DTensor
 
 from slime.utils import accelerator
-from .model import load_model
+from slime.backends.fsdp_utils.model import load_model
 from .model_check import Comparison
 
 

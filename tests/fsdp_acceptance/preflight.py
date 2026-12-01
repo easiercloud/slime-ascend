@@ -24,6 +24,7 @@ class ServingEnvironmentProbe:
 def run_initialization_check(args):
     """Initialize real training actors, check environment isolation, then release."""
     from slime.ray.placement_group import allocate_train_group
+    from .test_actor import AcceptanceFSDPActor
 
     placements = None
     group = None
@@ -31,7 +32,7 @@ def run_initialization_check(args):
     try:
         placements = create_placement_groups(args)
         group = allocate_train_group(args, args.actor_num_nodes, args.actor_num_gpus_per_node,
-                                     placements["actor"])
+                                     placements["actor"], actor_cls=AcceptanceFSDPActor)
         start_ids = group.create()
         ranks = ray.get([actor.check_runtime.remote() for actor in group._actor_handlers], timeout=120)
         serving = ServingEnvironmentProbe.remote()
@@ -47,7 +48,7 @@ def run_initialization_check(args):
             models = ray.get([actor.check_model.remote() for actor in group._actor_handlers], timeout=900)
         grpo = None
         if args.fsdp_grpo_check:
-            from slime.backends.fsdp_utils.grpo_fixture import run_grpo_check
+            from .grpo_fixture import run_grpo_check
             grpo = run_grpo_check(args, group)
         shutdown = ray.get([actor.shutdown.remote() for actor in group._actor_handlers], timeout=60)
         assert all(not item["distributed_initialized"] for item in shutdown)

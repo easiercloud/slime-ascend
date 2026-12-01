@@ -186,7 +186,7 @@ class RayTrainGroup:
 
     def update_weights(self) -> None:
         """Publish actor weights; disk reload is coordinated after all ranks save."""
-        if getattr(self.args, "fsdp_online_check", False) or getattr(self.args, "fsdp_sync_train", False):
+        if getattr(self.args, "fsdp_sync_train", False):
             from slime.backends.fsdp_utils.publication import publish_to_engines
 
             result = publish_to_engines(self)

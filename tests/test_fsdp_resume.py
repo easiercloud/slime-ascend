@@ -109,16 +109,10 @@ def test_sync_parser_reuses_common_load_without_megatron(tmp_path, monkeypatch, 
     from slime.utils.arguments import parse_args
 
     args, root = fixture(tmp_path)
-    argv = ['train.py', '--train-backend', 'fsdp', '--fsdp-sync-train',
-            '--fsdp-python-executable', sys.executable, '--fsdp-init-report', str(tmp_path / 'report.json'),
-            '--hf-checkpoint', args.hf_checkpoint, '--prompt-data', args.prompt_data,
-            '--save', str(tmp_path / 'save'), '--save-interval', '1', '--num-rollout', '1',
-            '--rollout-batch-size', '2',
-            '--actor-num-gpus-per-node', '2', '--num-gpus-per-node', '4', '--rollout-num-gpus', '2',
-            '--rollout-num-gpus-per-engine', '2', '--update-weight-transport', 'disk',
-            '--update-weight-disk-dir', args.update_weight_disk_dir, '--update-weight-disk-keep-files',
-            '--flush-cache-interval', '1', '--rollout-top-k', '-1', '--rollout-top-p', '1']
-    monkeypatch.setattr(sys, 'argv', argv)
+    from test_fsdp_entry import make_sync_cli
+
+    argv = make_sync_cli(monkeypatch, tmp_path, model=args.hf_checkpoint, prompt=args.prompt_data,
+                         save=tmp_path / "save", weights=args.update_weight_disk_dir)
     if unsupported_hook:
         argv += ['--rollout-sample-hook-path', 'custom.sample_hook']
         with pytest.raises(ValueError, match='rollout_sample_hook_path'):

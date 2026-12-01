@@ -96,7 +96,7 @@ class FSDPTrainer:
         return response_log_probs(logits, batch["input_ids"], [data["total_lengths"][i] for i in indices],
                                   [data["response_lengths"][i] for i in indices], self.args.rollout_temperature)
 
-    def train_batch(self, rollout_id, data, observer=None):
+    def train_batch(self, rollout_id, data):
         args, world = self.args, dist.get_world_size()
         collective_validate(data, args, self.model.config.vocab_size)
         # Freeze old-policy logprobs for the ENTIRE rollout before any updates.
@@ -114,13 +114,9 @@ class FSDPTrainer:
             self.turbo.train()
             # A no-grad forward can leave root parameters gathered.
             reshard_model(self.model)
-        if observer is not None:
-            observer.check_old(old)
         offset = 0
         reports = []
         for step, (count, global_size) in enumerate(zip(data["num_microbatches"], data["global_batch_sizes"], strict=True)):
-            if observer is not None:
-                observer.prepare_step(step, self.model)
             self.optimizer.zero_grad(set_to_none=True)
             metrics = torch.zeros(3, device=accelerator.device())
             for indices in data["micro_batch_indices"][offset:offset + count]:
@@ -130,14 +126,10 @@ class FSDPTrainer:
                 # Do not divide again by the number of microbatches.
                 (loss * (world / global_size)).backward()
                 metrics += micro_metrics
-                if observer is not None:
-                    observer.check_log_probs(step, indices, log_probs)
             dist.all_reduce(metrics)
             metrics /= global_size
             if not torch.isfinite(metrics).all():
                 raise ValueError("Nonfinite policy metrics; optimizer step cancelled")
-            if observer is not None:
-                observer.check_gradients(step, self.model)
             grad_norm = clip_sharded_gradients(self.model, args.clip_grad)
             self.optimizer.step()
             self.optimizer_steps += 1
@@ -145,8 +137,6 @@ class FSDPTrainer:
                       "pg_clipfrac": metrics[1].item(), "ppo_kl": metrics[2].item(),
                       "grad_norm": grad_norm, "lr": self.optimizer.param_groups[0]["lr"], "global_rollouts": global_size,
                       "microbatches_per_rank": count}
-            if observer is not None:
-                observer.check_update(step, self.model, report)
             reports.append(report)
             offset += count
         self.optimizer.zero_grad(set_to_none=True)

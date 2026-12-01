@@ -196,7 +196,7 @@ def builder_args():
 
 def test_real_batch_builder_normalizes_unique_rollouts_once():
     from slime.data.batch_builder import BatchBuilder
-    from slime.backends.fsdp_utils.grpo_fixture import fixed_samples
+    from fsdp_acceptance.grpo_fixture import fixed_samples
 
     samples = fixed_samples()
     data = BatchBuilder(builder_args()).convert(samples)

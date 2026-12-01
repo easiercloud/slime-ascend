@@ -9,7 +9,7 @@ import torch.nn.functional as F
 from transformers import GPT2Config
 
 from slime.backends.fsdp_utils.model import _wrap_units, load_model, tied_embeddings
-from slime.backends.fsdp_utils.model_check import causal_loss_sum, globally_normalized_loss
+from fsdp_acceptance.model_check import causal_loss_sum, globally_normalized_loss
 
 
 def test_variable_length_gradients_match_global_token_mean():

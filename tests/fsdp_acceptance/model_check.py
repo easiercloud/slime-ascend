@@ -15,7 +15,7 @@ from torch.distributed.tensor import DTensor
 from torch.distributed.fsdp import FSDPModule
 
 from slime.utils import accelerator
-from .model import load_model, tied_embeddings, wrap_model
+from slime.backends.fsdp_utils.model import load_model, tied_embeddings, wrap_model
 
 
 class Comparison:
@@ -66,7 +66,7 @@ def globally_normalized_loss(loss_sum, global_tokens, world_size):
 
 
 def make_check_optimizer(parameters):
-    """Fixed acceptance-test optimizer; production optimizer policy is future work."""
+    """Independent fixed AdamW oracle, separate from production OptimizerFactory."""
     return torch.optim.AdamW(parameters, lr=1e-4, betas=(0.9, 0.999), eps=1e-6,
                              weight_decay=0.01, foreach=False)
 

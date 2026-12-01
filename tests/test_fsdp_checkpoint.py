@@ -1,7 +1,6 @@
 """Checkpoint integrity, argument isolation and real CPU DCP state restoration."""
 
 import json
-import sys
 from types import SimpleNamespace
 
 import pytest
@@ -103,22 +102,12 @@ def test_real_dcp_optimizer_restoration_and_continuation(tmp_path):
             torch.testing.assert_close(value, restored.optimizer.state[b][name], rtol=0, atol=0)
 
 
-def test_checkpoint_parser_is_separate_from_megatron_load(monkeypatch, tmp_path):
+def test_checkpoint_parser_reuses_common_training_save(monkeypatch, tmp_path):
+    from test_fsdp_entry import make_sync_cli
     from slime.utils.arguments import parse_args
 
-    (tmp_path / "config.json").write_text('{"model_type":"qwen3"}')
-    argv = ["train.py", "--train-backend", "fsdp", "--fsdp-checkpoint-check",
-        "--fsdp-python-executable", sys.executable, "--fsdp-init-report", str(tmp_path / "report.json"),
-        "--hf-checkpoint", str(tmp_path), "--actor-num-gpus-per-node", "2", "--num-gpus-per-node", "4",
-        "--rollout-batch-size", "2", "--n-samples-per-prompt", "4", "--global-batch-size", "4",
-        "--micro-batch-size", "2", "--fsdp-checkpoint-save", str(tmp_path / "checkpoints")]
-    monkeypatch.setattr(sys, "argv", argv)
-    before = set(sys.modules)
+    make_sync_cli(monkeypatch, tmp_path)
     args = parse_args()
-    assert args.fsdp_checkpoint_check and args.debug_train_only
-    assert args.load is None and args.save is None
-    assert args.fsdp_checkpoint_save == tmp_path / "checkpoints"
-    assert not any(name.split(".")[0] in {"megatron", "megatron_adaptor"} for name in set(sys.modules) - before)
-    argv.extend(["--fsdp-checkpoint-load", str(tmp_path / "missing")])
-    with pytest.raises(ValueError, match="committed"):
-        parse_args()
+    assert args.load is None and args.save == str(tmp_path / "training")
+    assert args.fsdp_checkpoint_save == tmp_path / "training"
+    assert getattr(args, "fsdp_checkpoint_load", None) is None

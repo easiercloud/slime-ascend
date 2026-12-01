@@ -22,7 +22,7 @@ def tensor_digest(value):
 
 
 def state_probe(trainer, weight_version):
-    from .checkpoint import capture_rng, reshard, restore_rng
+    from slime.backends.fsdp_utils.checkpoint import capture_rng, reshard, restore_rng
 
     reshard(trainer)
     state = capture_rng()
@@ -55,6 +55,7 @@ def run_checkpoint_check(args):
     from slime.data.batch_builder import BatchBuilder
     from slime.ray.placement_group import allocate_train_group, create_placement_groups
     from .grpo_fixture import fixed_samples
+    from .test_actor import AcceptanceFSDPActor
 
     placements = group = None
     result = {"passed": False, "scope": "same-topology trainer continuation; fixed rollouts, no live serving or data cursor"}
@@ -63,7 +64,8 @@ def run_checkpoint_check(args):
     original_load = args.fsdp_checkpoint_load
     try:
         placements = create_placement_groups(args)
-        group = allocate_train_group(args, args.actor_num_nodes, args.actor_num_gpus_per_node, placements["actor"])
+        group = allocate_train_group(args, args.actor_num_nodes, args.actor_num_gpus_per_node, placements["actor"],
+                                     actor_cls=AcceptanceFSDPActor)
         # Exercise nonzero version restoration independently of a live server.
         group._disk_weight_version = 7
         starts = group.create()

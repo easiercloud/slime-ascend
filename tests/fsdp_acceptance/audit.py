@@ -8,7 +8,7 @@ participates in training decisions.
 import os
 from pathlib import Path
 
-from .resume import atomic_json
+from slime.backends.fsdp_utils.resume import atomic_json
 
 
 class SyncReport:
