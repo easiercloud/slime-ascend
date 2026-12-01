@@ -30,25 +30,26 @@ mkdir -p "$output"
 output=$(cd "$output" && pwd)
 : "${FSDP_SAVE_DIR:?Set the trainer checkpoint root}"
 : "${FSDP_WEIGHT_DIR:?Set a shared inference snapshot directory across restarts}"
+: "${FSDP_PROMPT_DATA:?Set the local prompt dataset path}"
 resume_args=()
 if [[ -n "${FSDP_LOAD_DIR:-}" ]]; then resume_args+=(--load "$FSDP_LOAD_DIR"); fi
 set +e
 timeout --signal=TERM --kill-after=20s "${FSDP_ONLINE_TIMEOUT_SECONDS:-2400}s" \
-  "${BASE_PYTHON:-python}" "$repo_root/examples/fsdp2/run-fsdp-init.py" \
+  "${BASE_PYTHON:-python}" "$SLIME_SOURCE_DIR/train.py" \
   --train-backend fsdp --fsdp-provider fsdpturbo --fsdp-sync-train \
   --fsdp-python-executable "$FSDP_PYTHON" \
-  --fsdp-init-report "$output/result.json" "${model_args[@]}" \
+  "${model_args[@]}" \
   --actor-num-nodes 1 --actor-num-gpus-per-node "$train_devices" --num-gpus-per-node "$total_devices" \
   --rollout-num-gpus "$rollout_devices" --rollout-num-gpus-per-engine "$engine_devices" \
   --advantage-estimator "${FSDP_ADVANTAGE_ESTIMATOR:-grpo}" \
   --rollout-batch-size "${FSDP_ROLLOUT_BATCH_SIZE:-2}" --n-samples-per-prompt "${FSDP_SAMPLES_PER_PROMPT:-4}" \
   --global-batch-size "${FSDP_GLOBAL_BATCH_SIZE:-8}" --micro-batch-size "${FSDP_MICRO_BATCH_SIZE:-1}" \
   --lr 1e-4 --fsdp-weight-decay 0 --rollout-temperature 1 --distributed-backend hccl --distributed-timeout-minutes 10 \
-  --num-rollout "${FSDP_NUM_ROLLOUT:-1}" --save "$FSDP_SAVE_DIR" --save-interval 1 "${resume_args[@]}" --rollout-max-response-len 96 --rollout-top-p 1 --rollout-top-k -1 \
-  --prompt-data "${FSDP_PROMPT_DATA:-$repo_root/examples/fsdp2/resume-qa.jsonl}" --input-key prompt --label-key label \
+  --num-rollout "${FSDP_NUM_ROLLOUT:-1}" --save "$FSDP_SAVE_DIR" --save-interval 1 ${resume_args[@]+"${resume_args[@]}"} --rollout-max-response-len 96 --rollout-top-p 1 --rollout-top-k -1 \
+  --prompt-data "$FSDP_PROMPT_DATA" --input-key prompt --label-key label \
   --apply-chat-template --apply-chat-template-kwargs '{"enable_thinking":false}' --rm-type f1 \
   --update-weight-mode full --update-weight-transport disk --update-weight-disk-dir "$FSDP_WEIGHT_DIR" \
-  --update-weight-disk-keep-files --flush-cache-interval 1 --save-debug-rollout-data "$output/rollout-{rollout_id}.pt" \
+  --update-weight-disk-keep-files --flush-cache-interval 1 \
   --sglang-device npu --sglang-attention-backend ascend --sglang-mem-fraction-static 0.4 \
   --sglang-context-length 2048 --sglang-max-total-tokens 8192 --sglang-max-running-requests 8 \
   --sglang-disable-cuda-graph --sglang-disable-radix-cache --sglang-router-port "${FSDP_ROUTER_PORT:-18377}" "$@" \

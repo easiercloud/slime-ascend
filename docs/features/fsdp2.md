@@ -1,91 +1,102 @@
-# FSDPTurbo 后端适配：初始化、模型和固定 rollout GRPO 验证
+# FSDPTurbo 训练后端
 
-本交付实现 FSDP 参数入口、训练 Actor 选择、独立 Python 环境、双卡通信与资源释放。
-选择 `--fsdp-init-only` 验证初始化，或 `--fsdp-model-check` 验证 Qwen3-0.6B
-模型加载、FSDP2 分片、前后向和一次 AdamW 更新。模型阶段详见 [模型验收](fsdp2-model.md)。
-`--fsdp-grpo-check` 接通固定 rollout 的数据读取、response log-prob、GRPO loss 和连续两次更新，
-详见 [GRPO 验收](fsdp2-grpo.md)。`--fsdp-online-check` 增加真实 SGLang 生成、
-GRPO 更新和 HF 磁盘权重同步，详见 [在线验收](fsdp2-online.md)。训练 actor 的 checkpoint 保存与恢复详见 [检查点验收](fsdp2-checkpoint.md)。
-`--fsdp-sync-train` 接通原生同步主循环和训练/数据共同恢复，详见 [同步续训](fsdp2-sync-resume.md)。
+通过 `--train-backend fsdp --fsdp-sync-train` 运行 Slime 的单机同步策略训练。
+Slime 继续负责 Ray Actor、rollout、批次排程、训练循环和 SGLang 权重发布；
+FSDPTurbo 提供 FSDP2 分片、梯度范数与裁剪工具及 `OptimizerFactory`。
+默认训练后端仍为 Megatron。
 
-## 代码维护与构建
+模型、算法和优化器接口见 [后端设计](fsdp2-integration.md)，
+训练检查点与数据游标恢复见 [同步续训](fsdp2-sync-resume.md)。
+当前交付只保留训练适配，验收 fixture、独立 oracle、验收报告入口及本次新增的 FSDP 测试不随正式补丁交付。
 
-外层 slime-ascend 是交付仓库，`slime/` 是固定上游提交应用补丁后的运行代码。
-`patches/features/0001-fsdpturbo-backend-entry.patch` 包含入口、Actor、预检和单测。
-`patches/features/0002-fsdpturbo-qwen3-model.patch` 在其后添加模型加载、分片及数值验收。
-`patches/features/0003-fsdpturbo-grpo.patch` 添加固定 rollout 训练链路和 GRPO 数值验收。
-`patches/features/0004-fsdpturbo-online.patch` 添加 HF 权重发布和两轮真实 rollout 闭环验收。
-`patches/features/0005-fsdpturbo-checkpoint.patch` 添加分片训练状态保存、恢复与连续训练等价验收。
-`patches/features/0006-fsdpturbo-sync-resume.patch` 添加 object-store 同步训练、数据游标联合提交与冷启动续训。
-`patches/npu-compat/bounded-port-search.patch` 单独保存现有基线需要的端口查找修复。
-补丁由 `patches/MANIFEST.toml` 注册并校验 SHA256；`build.sh` 按
-`npu-compat`、`upstream-fixes`、`features` 顺序应用，每类内遵循清单顺序。
-不要仅提交子模块指针：功能源码通过补丁交付，环境脚本、示例和本文直接由外层仓库维护。
+## 构建与环境
 
-在干净检出中构建：
+外层仓维护环境和补丁，`slime/` 是固定上游应用补丁后的运行源码。
+以 `patches/MANIFEST.toml` 的文件、顺序和 SHA256 为准；不要仅提交修改后的子模块指针。
+在独立、干净的检出中执行：
 
 ```bash
 python scripts/check_patch_manifest.py
 bash build.sh
 ```
 
-`build.sh` 会清理子模块，不能直接在含有未保存修改的开发目录运行。
-补丁生成和回放应在独立目录进行；开发者可直接编辑子模块，验收后生成 format-patch。
+`build.sh` 会清理子模块，不应在含未保存修改的开发目录执行。
+最终生成源码应包含训练、checkpoint 和推理发布代码，不包含已删除的验收模块和专用测试入口。
 
-## 固定环境
+A2 核心运行版本是 CANN 9.1.0、Python 3.12、torch 2.10.0、
+torch_npu 2.10.0.post6、Transformers 5.12.1。
+FSDPTurbo 使用基线 `262f5ba4ae266d62b01c7e8a2e2bc46d46d1a0c3`
+及 [NPU accelerator 回移补丁](../../patches/third_party/fsdp-turbo/README.md)。
+完整检查项见 `scripts/fsdp2/pinned-runtime.json`；版本匹配只说明环境元数据满足约束，不能证明数值精度。
 
-FSDPTurbo 提交固定为 `0383285e5a7e75d269624354fcc958bd6dcda739`。
-已验证镜像环境为 Python 3.12.9、Torch 2.10.0、TorchNPU 2.10.0.post7、CANN 9.2。
-训练 venv 使用 Transformers 5.16.0；原推理环境保持 Transformers 5.12.1。
-其他训练依赖见 `requirements/fsdp2.txt`。此文件不是镜像全部依赖的锁文件，
-也不表示支持其他 Torch/CANN 组合。TorchAO 原生扩展当前不可用，首期不启用量化。
-
-在原镜像 Python 中执行以下命令，目录按实际位置设置：
+需要隔离训练解释器时，在镜像原 Python 下执行：
 
 ```bash
 bash scripts/install-fsdp-environment.sh /absolute/FSDPTurbo /absolute/new-fsdp-venv
 ```
 
-脚本要求 provider 提交匹配且工作区干净、venv 目录不存在。已有验收环境可以直接复用。
-不要全局激活训练 venv；仅训练 Actor 使用它，driver 和 SGLang 使用原解释器。
-脚本只安装训练依赖，不拉镜像、不修改宿主驱动和 CANN、不重新安装共享 Torch。
+该脚本检查 provider 与固定版本，创建独立 venv 并安装 `requirements/fsdp2.txt`。
+仅训练 Actor 使用 `--fsdp-python-executable`；driver 和 SGLang 保留原解释器。
+脚本不会拉取镜像、修改宿主驱动或安装共享 Torch。源码、模型、数据和输出目录须对相关进程可见。
 
-## 双卡初始化验收
+## 模型来源与资源
 
-容器应能访问四个 NPU；示例在其中两个设备上创建训练 Actor。SGLang 仅做 CPU
-worker 中的 ServerArgs 导入和环境检查，另外两张卡本阶段不进行推理。
-驱动 Python 必须能够导入 Ray、Slime 依赖和 SGLang；训练解释器需要导入相同版本 Ray。
+- 读取已有权重：`--hf-checkpoint MODEL_DIR` 加载本地 HF 配置及权重。
+- 按配置随机初始化：`--fsdp-random-init --fsdp-model-config MODEL_DIR/config.json`。
+  该目录还需有匹配的 tokenizer；如提供 `--hf-checkpoint`，应指向同一目录。
+  SGLang 以 dummy 权重启动，Slime 发布实际初始训练权重后才开始生成。
+- 通过 HF Auto 类或自定义 provider 选择模型，不在适配层固定 Qwen 配置。
+  具体架构仍须同时受所安装的 Transformers 和 SGLang 支持。
+- 训练卡数由 `--actor-num-gpus-per-node` 决定；推理卡数由 `--rollout-num-gpus`
+  和 `--rollout-num-gpus-per-engine` 决定。按已分配设备选择数量，并配置相容的 batch 排程。
 
-```bash
-export FSDP_PYTHON=/absolute/new-fsdp-venv/bin/python
-export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
-bash examples/fsdp2/run-init.sh
-```
+## 同步训练示例
 
-可通过 `BASE_PYTHON`、`FSDP_OUTPUT_DIR`、`SLIME_SOURCE_DIR` 覆盖 driver、日志和待验收源码目录。
-示例启动独立本地 Ray 集群并在结束时关闭自己的集群；不调用全局 `ray stop`。
-默认使用 `SLIME_MIN_PORT=50600`、HCCL host 60400–60499、NPU 61400–61499，
-共享服务器应为并发任务指定不同端口。选择空闲端口与实际监听之间仍存在竞争窗口，
-端口冲突不等同于通信算法失败。首次 provider 加载可能编译算子；默认总超时600秒。
-
-成功输出 `result.json`、`run.log`、`exit-code.txt`，退出码为0，报告 `passed: true`。
-验证项目包括 FP32/BF16 all-reduce、all-gather、reduce-scatter 的数值、独立解释器、
-无 Megatron/Adaptor/SGLang 导入及通信组销毁。Slime 入口不导入 TransformerEngine；
-FSDPTurbo 自身注册可选 CUDA 算子时可能导入它，报告在 `optional_provider_imports`
-中如实记录，不把它误报成 Slime 对 Megatron 的依赖，也不宣称完全没有 TE 导入。
-
-## 回归与当前限制
+从外层仓根目录运行。先设置已有模型、math 奖励所需 `prompt`/`label` 数据、
+已分配卡数、可写输出目录以及训练/推理解释器。训练与推理使用分开的设备。
 
 ```bash
-PYTHONPATH="$PWD/slime${PYTHONPATH:+:$PYTHONPATH}" python -m pytest \
-  slime/tests/test_fsdp_entry.py \
-  slime/tests/test_fsdp_model.py slime/tests/test_fsdp_grpo.py slime/tests/test_fsdp_weight_sync.py slime/tests/test_fsdp_checkpoint.py slime/tests/test_fsdp_resume.py \
-  slime/tests/test_megatron_argument_validation.py \
-  slime/tests/utils/test_sglang_arguments.py -q
+PYTHONPATH="$PWD/slime${PYTHONPATH:+:$PYTHONPATH}" "$BASE_PYTHON" slime/train.py \
+  --train-backend fsdp --fsdp-provider fsdpturbo --fsdp-sync-train \
+  --fsdp-python-executable "$FSDP_PYTHON" \
+  --hf-checkpoint "$HF_MODEL_DIR" \
+  --actor-num-nodes 1 --actor-num-gpus-per-node "$TRAIN_DEVICES" \
+  --num-gpus-per-node "$DEVICES_PER_NODE" \
+  --rollout-num-gpus "$ROLLOUT_DEVICES" \
+  --rollout-num-gpus-per-engine "$SERVING_TP" \
+  --prompt-data "$PROMPT_DATA" --input-key prompt --label-key label \
+  --rm-type math --advantage-estimator grpo \
+  --rollout-batch-size "$ROLLOUT_BATCH_SIZE" \
+  --n-samples-per-prompt "$SAMPLES_PER_PROMPT" \
+  --global-batch-size "$GLOBAL_BATCH_SIZE" \
+  --micro-batch-size "$MICRO_BATCH_SIZE" \
+  --rollout-max-response-len "$MAX_RESPONSE_LEN" \
+  --rollout-top-p 1 --rollout-top-k -1 \
+  --num-rollout "$NUM_ROLLOUTS" \
+  --save "$CHECKPOINT_DIR" --save-interval "$SAVE_INTERVAL" \
+  --update-weight-transport disk --update-weight-disk-dir "$WEIGHT_DIR" \
+  --update-weight-disk-keep-files --flush-cache-interval 1 \
+  --distributed-backend hccl
 ```
 
-默认训练后端仍为 Megatron。FSDP 初始化拒绝 offload、同卡训练推理、PPO critic、
-reference/KL、OPD、容错、routing replay 等未实现组合。
-在线检查限定单机 Qwen3、2 张训练卡加 2 张推理卡、两轮同步 GRPO，以及完整 BF16 磁盘发布。
-显式开启 `--fsdp-sync-train` 可运行同步训练并从完整的训练/数据边界冷启动续训；长期稳定性仍需验证。
-尚未开放异步 rollout、多节点、增量同步或零拷贝同步。
+按模型补充 tokenizer、chat-template 及 SGLang 配置。
+随机初始化时，用前述配置来源参数替换已有权重参数。独立实验使用新的 checkpoint 和发布目录。
+正常训练使用 Slime 日志，不生成被移除的验收专用 `result.json`。
+
+也可使用 `examples/fsdp2/run-sync-train.sh` 作为参数模板：必须设置真实本地数据集
+`FSDP_PROMPT_DATA`、模型来源、`FSDP_SAVE_DIR` 和 `FSDP_WEIGHT_DIR`。
+该脚本默认使用 `prompt`/`label` 和 F1 奖励，可按任务调整；训练/推理卡数由
+`FSDP_TRAIN_DEVICES`、`FSDP_ROLLOUT_DEVICES`、`FSDP_DEVICES_PER_ENGINE` 配置。
+脚本直接调用 `train.py`，沿用现有 Ray 配置或原生启动，不再创建固定四卡验收集群，也不执行全局 `ray stop`。
+
+## 支持边界
+
+支持 GRPO、GSPO、CISPO，通过 Slime 公共优势与策略公式计算更新；
+FP32 主权重、BF16 计算、FP32 梯度规约，使用选定优化器更新分片参数。
+HF BF16 快照用于推理；训练续训另用含优化器、RNG 和数据游标的检查点。
+
+当前要求单节点、object-store、内置同步 rollout/data source、完整磁盘权重更新和 TP-only SGLang。
+不接入多节点、offload、同卡训推、critic/reference/KL/OPD、容错、routing replay、
+异步/partial rollout、动态 batching/sampling、量化推理或自定义策略/rollout hooks。
+参数校验以生成源码中的 `slime/backends/fsdp_utils/arguments.py` 为准。
+功能接口的存在不代表所有模型、优化器、训推精度和长期收敛已经验证。

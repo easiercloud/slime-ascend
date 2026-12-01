@@ -1,55 +1,47 @@
-# FSDPTurbo 同步训练与冷启动续训
+# FSDPTurbo 同步训练与续训
 
-`--fsdp-sync-train` 进入 Slime 原有 `train.py` 主循环，使用 object-store、同步 SGLang rollout、GRPO 和完整 HF 磁盘权重发布。
-首期限定单机 Qwen3、2 张训练卡和 2 张推理卡，固定并行规模、常量学习率、内置数据源和单个本地 JSONL 文件。
+`--train-backend fsdp --fsdp-sync-train` 使用 Slime 原有 `train.py` 主循环。
+模型由 HF 配置/权重或 provider 提供；算法支持 GRPO、GSPO、CISPO，优化器由 Turbo 工厂创建。
+训练与推理设备数量分别配置，不固定为两卡加两卡。启动命令见 [训练指南](fsdp2.md)。
 
-## 保存和恢复
+## 保存边界
 
-主循环完成当前 rollout 的训练后，依次保存分片模型/AdamW/各 rank RNG，以及原生数据源的游标。
-两者都成功后写入 `rollout/fsdp_committed_0000000.json`，最后原子更新 `fsdp_latest.json`。
-模型单独存在不能用于同步续训。恢复会校验文件哈希、训练进度、数据集及 tokenizer 内容、采样配置；不完整或不匹配时直接报错。
-模型分片的完整性和训练配置还会由训练 Actor 校验。
+当前 rollout 的训练完成后，保存顺序如下：
 
-`--save` 是训练检查点根目录；`--load` 指定要恢复的根目录。
-默认读取该目录的 `fsdp_latest.json`，也可用 `--ckpt-step 0` 选择已完整提交的 rollout 0。
-`--num-rollout` 是从零开始的总轮数：恢复 rollout 0 后设置为 2，实际执行 rollout 1。
-恢复较早的检查点时，如保存目录存在该轮或更晚的输出，需要指定新的 `--save` 目录。
-若失败发生在模型写入后、联合标记写入前，同样使用新保存目录从上一完整边界继续。
+1. 所有训练 rank 同步写 DCP 模型和选定优化器的状态，各自保存 RNG 与训练进度。
+2. 保存 Slime 内置数据源的游标。
+3. 两者完整后写 `rollout/fsdp_committed_0000000.json`，再原子更新 `fsdp_latest.json`。
 
-训练状态目录与推理权重目录必须分开。保存发生在当前轮的权重发布之前；重启会扫描已有 `weight_v*`，
-从更高版本重新发布恢复后的权重，获得所有引擎确认后才开始生成，避免覆盖已有快照或使用旧权重。
-HF 快照用于推理，不能代替包含优化器和 RNG 的训练检查点。
+只有模型目录不构成同步续训边界。恢复校验文件哈希、训练进度、数据集及 tokenizer、
+采样配置、模型/优化器配置和拓扑；不完整或不匹配时失败，不自动退回随机重训。
+初始配置及 tokenizer 资产在恢复时仍须可用。
 
-## 两个独立 driver 的示例
+`--save CHECKPOINT_ROOT` 指定保存根目录，`--save-interval` 指定保存周期。
+保存的是 FP32 主参数、优化器、各 rank 的 Python/NumPy/Torch CPU/NPU RNG、
+累计 optimizer step、rollout 进度与权重版本，不经过 BF16 推理快照转换。
+非默认优化器使用通用 state_dict；其分布式更新和恢复正确性仍须针对实现验证。
 
-先按 [环境说明](fsdp2.md) 准备依赖。以下命令使用同一数据集、检查点根目录和推理快照目录：
+## 从完整边界恢复
 
-```bash
-export FSDP_PYTHON=/absolute/fsdp-venv/bin/python
-export HF_CHECKPOINT=/absolute/models/Qwen3-0.6B
-export FSDP_SAVE_DIR=/absolute/run/checkpoints
-export FSDP_WEIGHT_DIR=/absolute/run/weights
-export FSDP_OUTPUT_DIR=/absolute/run/first
-export FSDP_NUM_ROLLOUT=1
-bash examples/fsdp2/run-sync-train.sh
+沿用相同训练配置并添加 `--load CHECKPOINT_ROOT`。
+默认读取 `fsdp_latest.json`，`--ckpt-step 0` 可显式选择已完整提交的 rollout 0。
+`--num-rollout` 表示从零开始的总目标轮数；例如完成 rollout 0 后设为 2，恢复时只执行 rollout 1。
+恢复较早边界时，如果保存目录中已有该轮或更晚输出，改用新的 `--save` 目录。
+模型写入后、联合标记写入前失败，也应使用新目录从上一完整边界继续。
 
-export FSDP_LOAD_DIR=$FSDP_SAVE_DIR
-export FSDP_OUTPUT_DIR=/absolute/run/resumed
-export FSDP_NUM_ROLLOUT=2
-bash examples/fsdp2/run-sync-train.sh
-```
+训练保存和推理发布分别使用 `--save` 与 `--update-weight-disk-dir`，目录应分开。
+保存发生在当前轮的权重发布之前；冷启动恢复时，Slime 扫描已有 `weight_v*`，
+从更高版本重新发布恢复后的权重，收到全部引擎确认后才开始生成。
+HF 快照仅用于推理，不能替代优化器/RNG/数据游标检查点。
 
-示例每次创建并关闭自己的 Ray 集群。`result.json` 记录训练起点、各 rank 步数、发布版本与权重 SHA256；
-`rollout-*.pt` 保存生成数据用于验收，联合标记记录数据游标。示例使用四条不同提示词便于检查续训没有回到第一批。
-`result.json` 的 `passed` 表示训练主循环走完，进程退出码为 0 才表示 driver 正常结束。
+## 范围
 
-## 支持边界
+- 同配置、同拓扑的冷启动续训；不提供重分片、在线扩缩容或保留推理会话的热重连。
+- 恢复训练状态和数据读取位置，不保证新启动 SGLang 的生成结果与不中断运行逐 token 相同。
+- 内置数据源使用单个本地数据文件，不接入 Straw、异步/partial rollout、动态过滤或定制数据源。
+- 检查点根目录由单个 driver 写入；文件系统须支持同目录原子替换、硬链接及 fsync。
+- 读取可信本地检查点。训练恢复能力与数值对照、生成质量和长期稳定性是独立验证项。
 
-- 重启后保留训练状态和数据读取位置，不承诺重新启动的 SGLang 生成结果与不中断运行逐 token 相同。
-- 不接入 Straw、异步/partial rollout、动态过滤、额外预取、定制数据源、参考模型/KL、多节点、offload 或在线扩缩容。
-- 当前仅支持新建推理会话的冷启动；失败时清理本次会话的资源，不支持保留推理服务的热重连。
-- 检查点目录只支持单个 driver 写入；文件系统需支持同目录原子替换、硬链接和 fsync。读取可信本地检查点。
-- 验收证明恢复边界和后端衔接，不能据此判断长程训练收敛或超参数适用性。
-
-补丁为 `patches/features/0006-fsdpturbo-sync-resume.patch`，依赖前五个 FSDPTurbo 功能补丁。
-共享保存函数只在显式开启 `--fsdp-sync-train` 时增加联合提交步骤，Megatron 路径保持原行为。
+实现分别位于生成源码的 `fsdp_utils/checkpoint.py`、`fsdp_utils/resume.py`
+及 Slime 公共保存流程。共享保存函数只在显式开启 `--fsdp-sync-train` 时增加联合提交步骤，
+Megatron 保持原有行为。

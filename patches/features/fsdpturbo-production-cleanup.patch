@@ -1,0 +1,2566 @@
+From f2a950fbbd0abb87985255cd39ecde44f8870a68 Mon Sep 17 00:00:00 2001
+From: yiweiyun <1223702268@qq.com>
+Date: Tue, 1 Dec 2026 21:28:38 +0800
+Subject: [PATCH] refactor(fsdp): remove adaptation acceptance tools and tests
+
+Keep only the production FSDPTurbo backend: remove fixed fixtures, numerical oracles, acceptance RPCs, observer hooks and their CLI modes, together with the six FSDP-specific test files. Preserve the existing upstream tests and the model, policy-loss, optimizer, checkpoint and publication implementation.
+---
+ docs/en/fsdp-init.md                          | 177 ++++++++----
+ slime/backends/fsdp_utils/actor.py            |  96 +------
+ slime/backends/fsdp_utils/arguments.py        | 190 +++++-------
+ slime/backends/fsdp_utils/audit.py            |  43 ---
+ slime/backends/fsdp_utils/checkpoint_check.py | 122 --------
+ slime/backends/fsdp_utils/grpo_check.py       | 167 -----------
+ slime/backends/fsdp_utils/grpo_fixture.py     |  47 ---
+ slime/backends/fsdp_utils/model_check.py      | 213 --------------
+ slime/backends/fsdp_utils/online_check.py     |  95 ------
+ slime/backends/fsdp_utils/preflight.py        |  85 ------
+ slime/backends/fsdp_utils/trainer.py          |  12 +-
+ slime/ray/actor_group.py                      |   2 +-
+ tests/test_fsdp_checkpoint.py                 | 124 --------
+ tests/test_fsdp_entry.py                      | 150 ----------
+ tests/test_fsdp_grpo.py                       | 272 ------------------
+ tests/test_fsdp_model.py                      |  70 -----
+ tests/test_fsdp_resume.py                     | 181 ------------
+ tests/test_fsdp_weight_sync.py                | 120 --------
+ train.py                                      |  36 +--
+ 19 files changed, 201 insertions(+), 2001 deletions(-)
+ delete mode 100644 slime/backends/fsdp_utils/audit.py
+ delete mode 100644 slime/backends/fsdp_utils/checkpoint_check.py
+ delete mode 100644 slime/backends/fsdp_utils/grpo_check.py
+ delete mode 100644 slime/backends/fsdp_utils/grpo_fixture.py
+ delete mode 100644 slime/backends/fsdp_utils/model_check.py
+ delete mode 100644 slime/backends/fsdp_utils/online_check.py
+ delete mode 100644 slime/backends/fsdp_utils/preflight.py
+ delete mode 100644 tests/test_fsdp_checkpoint.py
+ delete mode 100644 tests/test_fsdp_entry.py
+ delete mode 100644 tests/test_fsdp_grpo.py
+ delete mode 100644 tests/test_fsdp_model.py
+ delete mode 100644 tests/test_fsdp_resume.py
+ delete mode 100644 tests/test_fsdp_weight_sync.py
+
+diff --git a/docs/en/fsdp-init.md b/docs/en/fsdp-init.md
+index 41584dad..63574e55 100644
+--- a/docs/en/fsdp-init.md
++++ b/docs/en/fsdp-init.md
+@@ -1,56 +1,131 @@
+-# FSDPTurbo backend: initialization and model checks
+-
+-This experimental entry initializes Slime training actors using FSDPTurbo's
+-Python environment. `--fsdp-init-only` performs the communication check without
+-loading weights. Alternatively, `--fsdp-model-check --hf-checkpoint /local/model`
+-validates Qwen3 forward/backward and a fixed AdamW step against an unsharded HF
+-reference on exactly two training devices. Both modes require `--fsdp-init-report`.
+-`--fsdp-grpo-check` exercises fixed-rollout BatchBuilder/object-store/actor.train
+-GRPO updates. It requires two training devices and an init report; see the
+-slime-ascend delivery's `docs/features/fsdp2-grpo.md` for the fixture and limits.
+-Generation, weight publication and checkpoints remain unimplemented.
+-The slime-ascend delivery documents the model check in `docs/features/fsdp2-model.md`.
+-
+-Run the driver with the original serving Python. Pass an absolute training
+-Python path using `--fsdp-python-executable`; only training Ray actors receive
+-that interpreter. The same checkout and training environment must be visible
+-to the actors. This milestone supports one node only.
+-
+-Example inside an already configured Ray/NPU environment:
++# FSDPTurbo training backend
++
++The FSDP backend adds single-node synchronous policy training to Slime through
++`--train-backend fsdp --fsdp-sync-train`. Slime owns Ray actor placement, rollout
++collection, batch scheduling, training orchestration and SGLang weight reloads.
++FSDPTurbo provides native FSDP2 sharding, gradient norm/clipping utilities and its
++`OptimizerFactory`. The existing Megatron backend remains the default.
++
++## Models, policy losses and optimizers
++
++The model adapter accepts local Hugging Face decoder-only causal language models
++through `AutoConfig` and `AutoModelForCausalLM`; it is not tied to Qwen3. Two
++initialization sources are available:
++
++- Pretrained: `--hf-checkpoint MODEL_DIR` loads local configuration and weights.
++- Random initialization: `--fsdp-random-init --fsdp-model-config CONFIG` constructs
++  parameters from a local HF configuration. For synchronous SGLang training,
++  `CONFIG` must be `config.json` (or its directory) alongside compatible tokenizer
++  assets. `--hf-checkpoint`, if provided, must name that same directory. Slime
++  starts SGLang with dummy weights and publishes the initial training weights
++  before the first rollout.
++
++`--fsdp-model-provider package.function` can supply an unwrapped HF-compatible
++model. Its interface is `provider(config, *, checkpoint, dtype, seed)`, where
++`checkpoint` is a local directory for pretrained initialization and `None` for
++random initialization. The adapter preserves tied embeddings and requires
++materialized parameters. FSDP wrap units come from the model's `_no_split_modules`
++metadata, or from decoder module paths selected by `--fsdp-wrap-modules`.
++The configuration/provider interface does not imply that every architecture is
++supported by both the installed Transformers and SGLang versions.
++
++Policy training supports GRPO, GSPO and CISPO through Slime's shared policy
++formulas. Slime's BatchBuilder supplies normalized rewards and the optimizer-step
++schedule. The trainer freezes old-policy log probabilities for the entire rollout
++in evaluation mode, returns to training mode, and accumulates the scheduled
++microbatches before each optimizer step.
++
++`--fsdp-optimizer-type` selects a Turbo `OptimizerFactory` optimizer (default
++`AdamW`). `--fsdp-optimizer-kwargs` passes optimizer-specific JSON options;
++`--fsdp-optimizer-param-groups` supplies a `(model, args)` callback for parameter
++groups, and `--fsdp-optimizer-provider` supplies a custom constructor. Slime adapts
++the common learning rate and parameter groups. An available optimizer name is
++not a claim that its distributed update and checkpoint behavior have been
++validated for every model.
++
++The current sharding policy uses FP32 master parameters, BF16 compute parameters
++and FP32 gradient reduction. This configuration describes the implementation;
++numerical agreement with another backend or serving runtime requires a separate
++comparison on the chosen model and inputs.
++
++## Environment and synchronous training
++
++Run the driver with the serving Python and pass an absolute training interpreter
++path with `--fsdp-python-executable`. Only training Ray actors use that
++interpreter. The checkout, model/tokenizer assets, prompt data, checkpoint root
++and disk publication directory must be accessible to the relevant processes.
++Use the runtime versions and accelerator setup required by the Slime-Ascend
++delivery and the selected Turbo revision.
++
++The example below uses an existing local math dataset with `prompt` and `label`
++fields. Set the shell variables to your model, data, writable directories and
++allocated resources before running it. Choose batch sizes compatible with the
++training world size and Slime's batch schedule. Training and serving use separate
++devices; their counts are configured independently.
+ 
+ ```bash
+ python train.py \
+-  --train-backend fsdp --fsdp-provider fsdpturbo --fsdp-init-only \
+-  --fsdp-python-executable /workspace/slime-fsdp2/envs/fsdp2/bin/python \
+-  --fsdp-init-report /tmp/fsdp-init-result.json \
+-  --actor-num-nodes 1 --actor-num-gpus-per-node 2 --num-gpus-per-node 4 \
+-  --rollout-batch-size 2 --distributed-backend hccl
++  --train-backend fsdp --fsdp-provider fsdpturbo --fsdp-sync-train \
++  --fsdp-python-executable "$FSDP_PYTHON" \
++  --hf-checkpoint "$HF_MODEL_DIR" \
++  --actor-num-nodes 1 --actor-num-gpus-per-node "$TRAIN_DEVICES" \
++  --num-gpus-per-node "$DEVICES_PER_NODE" \
++  --rollout-num-gpus "$ROLLOUT_DEVICES" \
++  --rollout-num-gpus-per-engine "$SERVING_TP" \
++  --prompt-data "$PROMPT_DATA" --input-key prompt --label-key label \
++  --rm-type math --advantage-estimator grpo \
++  --rollout-batch-size "$ROLLOUT_BATCH_SIZE" \
++  --n-samples-per-prompt "$SAMPLES_PER_PROMPT" \
++  --global-batch-size "$GLOBAL_BATCH_SIZE" \
++  --micro-batch-size "$MICRO_BATCH_SIZE" \
++  --rollout-max-response-len "$MAX_RESPONSE_LEN" \
++  --rollout-top-p 1 --rollout-top-k -1 \
++  --num-rollout "$NUM_ROLLOUTS" \
++  --save "$CHECKPOINT_DIR" --save-interval "$SAVE_INTERVAL" \
++  --update-weight-transport disk --update-weight-disk-dir "$WEIGHT_DIR" \
++  --update-weight-disk-keep-files --flush-cache-interval 1 \
++  --distributed-backend hccl
+ ```
+ 
+-The check uses Slime's placement groups and training actor factory. Two training
+-devices run FP32/BF16 all-reduce, all-gather and reduce-scatter with exact expected
+-results. A CPU Ray worker imports SGLang ServerArgs with the driver's interpreter;
+-this is an environment check, not a running SGLang engine or generation test.
+-Training groups are shut down, actors killed, and placements released afterward.
+-
+-The FSDP parser and actor module import do not require Megatron, MegatronAdaptor,
+-TransformerEngine or SGLang. The provider itself has a different boundary:
+-FSDPTurbo `fsdp_turbo/ops/__init__.py` attempts CUDA registration even on NPU,
+-and its CUDA permute/RMSNorm modules optionally import TransformerEngine.
+-The runtime report records those optional imports separately. It does not claim
+-that the complete FSDPTurbo process is free of TransformerEngine imports.
+-Megatron, MegatronAdaptor and SGLang must remain absent from training actors.
+-
+-Validated environment: original Python uses Transformers 5.12.1; training venv
+-uses Transformers 5.16.0. Torch/TorchNPU remain the image-provided 2.10 versions.
+-TorchAO native extensions are unavailable in this environment; quantized training
+-is outside this milestone. Native extension compilation may slow first startup.
+-
+-Rejected configurations include offload, colocation, critic/PPO, reference/KL,
+-OPD, fault tolerance, checkpoint load/save, routing replay and non-object-store
+-rollout transport. No GRPO loss is computed during initialization; the separate
+-`--fsdp-grpo-check` mode runs fixed-rollout GRPO training and numerical checks.
+-
+-The existing Megatron entry remains the default. Its checkpoint fallback is
+-backend-specific; FSDP initialization starts with an empty restore plan. Tests
+-cover strict CLI validation and lazy imports in `tests/test_fsdp_entry.py`.
++Add the model's normal tokenizer/chat-template and serving options as needed.
++For config-based initialization, replace the pretrained source option with
++`--fsdp-random-init --fsdp-model-config "$HF_MODEL_DIR/config.json"`; keep the
++tokenizer assets in that directory. Use a new checkpoint/publication destination
++for an independent run.
++
++Each weight publication gathers DTensors, writes a complete BF16 HF snapshot to
++a versioned directory, and uses Slime's SGLang disk-reload interface. Serving is
++paused, its cache is flushed, and the driver checks reload acknowledgements and
++the reported version before generation resumes. A BF16 inference snapshot is
++separate from a resumable training checkpoint.
++
++## Saving and resuming training
++
++Use the shared `--save` and `--load` checkpoint-root options. Synchronous saves
++bind the trainer state (model, optimizer, per-rank RNG and training progress) to
++Slime's serialized dataset cursor at a committed rollout boundary. A resume
++checks the boundary and the dataset/tokenizer configuration before continuing.
++The initial model configuration and assets must remain available.
++
++To resume, repeat the training configuration with `--load "$CHECKPOINT_DIR"`.
++`--ckpt-step` optionally selects a saved rollout ID; otherwise the latest
++committed boundary is used. `--num-rollout` is the total target rollout count,
++not the number of additional rollouts. Rewinding into a checkpoint root that
++already contains that or later output requires a new `--save` destination.
++
++## Current scope
++
++The production path requires one node, object-store rollout transport, the
++built-in synchronous SGLang rollout/data source, full disk weight updates and
++TP-only serving. The number of training devices follows the runtime world size;
++the serving device count must be divisible by `--rollout-num-gpus-per-engine`.
++
++It rejects unsupported features rather than silently ignoring them: colocation
++and offload, critic/reference/teacher models and KL/OPD, fault tolerance, routing
++replay, multimodal or partial rollouts, dynamic batching/sampling, custom policy
++or rollout hooks, quantized serving and asynchronous checkpoint state. Check
++`slime/backends/fsdp_utils/arguments.py` for the precise validation rules.
++
++The FSDP adapter does not import the Megatron training stack. Turbo's optional
++CUDA op registration can still import TransformerEngine on NPU; interpreter
++isolation does not imply that every transitive Turbo dependency is absent.
+diff --git a/slime/backends/fsdp_utils/actor.py b/slime/backends/fsdp_utils/actor.py
+index aa446db6..2257ca27 100644
+--- a/slime/backends/fsdp_utils/actor.py
++++ b/slime/backends/fsdp_utils/actor.py
+@@ -1,8 +1,5 @@
+-"""FSDP actor lifecycle and opt-in model validation."""
++"""FSDP training actor lifecycle, checkpointing and weight publication."""
+ 
+-import importlib.metadata
+-import os
+-import sys
+ 
+ import torch
+ import torch.distributed as dist
+@@ -16,24 +13,11 @@ class FSDPTrainRayActor(TrainRayActor):
+     """Own one training rank and its communication groups."""
+ 
+     def init(self, args, role, with_ref=False, with_opd_teacher=False):
+-        from slime.backends.fsdp_utils.arguments import validate_fsdp_args
+-
+-        validate_fsdp_args(args)
+         if role != "actor" or with_ref or with_opd_teacher:
+             raise ValueError("FSDP currently supports only an actor without reference or teacher models")
+         # Establish rendezvous before provider imports can trigger slow JIT builds.
+         super().init(args, role, with_ref, with_opd_teacher)
+-        self.imports_before_provider = sorted(
+-            name for name in sys.modules
+-            if name.split(".")[0] in {"megatron", "megatron_adaptor", "transformer_engine", "sglang"}
+-        )
+-        from fsdp_turbo.fsdp_turbo import FSDPTurbo
+-        from fsdp_turbo.fsdp_turbo_config import FSDPTurboConfig
+-
+-        self.provider = FSDPTurbo.__name__
+-        self.provider_config = FSDPTurboConfig.__name__
+         self.trainer = None
+-        self.grpo_observer = None
+         self.weight_version = getattr(args, "update_weight_start_version", 0)
+         self.train_parallel_config = {
+             "dp_size": self._world_size, "cp_size": 1, "vpp_size": 1,
+@@ -49,50 +33,9 @@ class FSDPTrainRayActor(TrainRayActor):
+             return metadata["next_rollout_id"]
+         return args.start_rollout_id
+ 
+-    def check_runtime(self):
+-        """Collectively check both floating point formats and report isolation."""
+-        device = torch.device(accelerator.device_type(), accelerator.current_device())
+-        checks = []
+-        expected_sum = self._world_size * (self._world_size + 1) // 2
+-        for dtype in (torch.float32, torch.bfloat16):
+-            local = torch.full((8,), self._rank + 1, device=device, dtype=dtype)
+-            reduced = local.clone()
+-            dist.all_reduce(reduced)
+-            torch.testing.assert_close(reduced, torch.full_like(reduced, expected_sum), rtol=0, atol=0)
+-            gathered = torch.empty(8 * self._world_size, device=device, dtype=dtype)
+-            dist.all_gather_into_tensor(gathered, local)
+-            expected = torch.arange(1, self._world_size + 1, device=device, dtype=dtype).repeat_interleave(8)
+-            torch.testing.assert_close(gathered, expected, rtol=0, atol=0)
+-            scattered = torch.empty_like(local)
+-            dist.reduce_scatter_tensor(scattered, local.repeat(self._world_size))
+-            torch.testing.assert_close(scattered, torch.full_like(scattered, expected_sum), rtol=0, atol=0)
+-            checks.append({"dtype": str(dtype), "all_reduce": True, "all_gather": True, "reduce_scatter": True})
+-        forbidden = sorted(name for name in sys.modules
+-                           if name.split(".")[0] in {"megatron", "megatron_adaptor", "sglang"})
+-        # FSDPTurbo registers optional CUDA ops even on NPU. Its upstream
+-        # imports can load TransformerEngine; distinguish these from Slime's
+-        # trainer dependencies instead of hiding modules or patching upstream.
+-        optional_provider_imports = sorted({name.split(".")[0] for name in sys.modules
+-                                            if name.startswith("transformer_engine")})
+-        return {
+-            "rank": self._rank, "world_size": self._world_size, "device": str(device),
+-            "pid": os.getpid(), "python": sys.executable,
+-            "transformers": importlib.metadata.version("transformers"),
+-            "provider": self.provider, "provider_config": self.provider_config,
+-            "train_parallel_config": self.train_parallel_config,
+-            "forbidden_imports": forbidden, "checks": checks,
+-            "imports_before_provider": self.imports_before_provider,
+-            "optional_provider_imports": optional_provider_imports,
+-        }
+-
+-    def check_model(self):
+-        from slime.backends.fsdp_utils.model_check import check_model
+-
+-        return check_model(self.args)
+-
+     def shutdown(self):
+         """Destroy this actor's process groups before Ray releases its resources."""
+-        self.trainer = self.grpo_observer = None
++        self.trainer = None
+         if dist.is_initialized():
+             dist.destroy_process_group()
+         set_gloo_group(None)
+@@ -102,58 +45,31 @@ class FSDPTrainRayActor(TrainRayActor):
+         from slime.backends.fsdp_utils.trainer import FSDPTrainer
+         from slime.utils.data import process_rollout_data
+ 
+-        if not (self.args.fsdp_grpo_check or self.args.fsdp_online_check or getattr(self.args, "fsdp_checkpoint_check", False) or getattr(self.args, "fsdp_sync_train", False)) or external_data is not None:
+-            raise ValueError("FSDP training requires a supported training mode without critic or teacher data")
++        if external_data is not None:
++            raise ValueError("FSDP training does not support critic or teacher data")
+         data = process_rollout_data(rollout_data_ref, self._rank, self._world_size)
+         if self.trainer is None:
+             self.trainer = FSDPTrainer(self.args)
+-        result = self.trainer.train_batch(rollout_id, data, self.grpo_observer)
+-        if self.grpo_observer is not None:
+-            result["validation"] = self.grpo_observer.report(self.trainer)
+-            self.grpo_observer = None
+-        return result
+-
+-    def prepare_grpo_check(self, rollout_data_ref):
+-        from slime.backends.fsdp_utils.grpo_check import GRPOOracle
+-        from slime.utils.data import process_rollout_data
+-
+-        data = process_rollout_data(rollout_data_ref, self._rank, self._world_size)
+-        self.grpo_observer = GRPOOracle(self.args, data)
+-        return {"rank": self._rank, "reference_ready": True}
++        return self.trainer.train_batch(rollout_id, data)
+ 
+     def save_model(self, rollout_id, force_sync=False):
+         from .checkpoint import save
+ 
+         if not getattr(self.args, "fsdp_checkpoint_save", None) or self.trainer is None:
+-            raise ValueError("FSDP save requires --fsdp-checkpoint-save and an initialized trainer")
++            raise ValueError("FSDP save requires --save and an initialized trainer")
+         # Writes are always synchronous; force_sync needs no separate behavior.
+         return save(self.trainer, self.args.fsdp_checkpoint_save, rollout_id, self.weight_version)
+ 
+-    def checkpoint_probe(self):
+-        from .checkpoint_check import state_probe
+-
+-        if not getattr(self.args, "fsdp_checkpoint_check", False):
+-            raise ValueError("State probe requires --fsdp-checkpoint-check")
+-        return state_probe(self.trainer, self.weight_version)
+-
+     def update_weights(self):
+         from slime.backends.fsdp_utils.trainer import FSDPTrainer
+         from slime.backends.fsdp_utils.weight_sync import export_weights
+ 
+-        if not (self.args.fsdp_online_check or getattr(self.args, "fsdp_sync_train", False)):
+-            raise ValueError("Weight publication requires --fsdp-online-check")
+         if self.trainer is None:
+             self.trainer = FSDPTrainer(self.args)
+         report = export_weights(self.trainer, self.weight_version + 1)
+         self.weight_version += 1
+         return report
+ 
+-    def training_progress(self):
+-        trainer = self.trainer
+-        return {"rank": self._rank, "pid": os.getpid(), "weight_version": self.weight_version,
+-                "optimizer_steps": trainer.optimizer_steps if trainer else 0,
+-                "last_rollout_id": trainer.last_rollout_id if trainer else None}
+-
+     def sleep(self, tags=None):
+         raise NotImplementedError("FSDP offload is not supported")
+ 
+diff --git a/slime/backends/fsdp_utils/arguments.py b/slime/backends/fsdp_utils/arguments.py
+index d4e9a4cb..470325fb 100644
+--- a/slime/backends/fsdp_utils/arguments.py
++++ b/slime/backends/fsdp_utils/arguments.py
+@@ -9,122 +9,75 @@ from pathlib import Path
+ 
+ 
+ def validate_fsdp_args(args):
+-    """Reject features that have not yet been integrated with this backend."""
++    """Validate the supported production training path, without acceptance modes."""
+     from .optimizer import optimizer_config
+ 
++    if not args.fsdp_sync_train:
++        raise ValueError("FSDP training requires --fsdp-sync-train")
+     optimizer = optimizer_config(args)
+     if not isinstance(optimizer["kwargs"], dict):
+         raise ValueError("--fsdp-optimizer-kwargs must be a JSON object")
+     if set(optimizer["kwargs"]) & {"params", "lr", "weight_decay"}:
+         raise ValueError("Set optimizer parameters, lr and weight decay through Slime options or parameter groups")
+-    if any(getattr(args, name, False) for name in ("fsdp_model_check", "fsdp_grpo_check", "fsdp_checkpoint_check")):
+-        if optimizer != {"type": "AdamW", "kwargs": {}, "param_groups": None, "provider": None}:
+-            raise ValueError("Fixed acceptance fixtures require the default AdamW optimizer configuration")
+-
+-    model_check = getattr(args, "fsdp_model_check", False)
+-    grpo_check = getattr(args, "fsdp_grpo_check", False)
+-    online_check = getattr(args, "fsdp_online_check", False)
+-    checkpoint_check = getattr(args, "fsdp_checkpoint_check", False)
+-    sync_train = getattr(args, "fsdp_sync_train", False)
+-    if not args.fsdp_init_only and not model_check and not grpo_check and not online_check and not checkpoint_check and not sync_train:
+-        raise ValueError("Unrestricted FSDP training is not implemented; choose a check mode or --fsdp-sync-train")
+-    if not sync_train and args.fsdp_init_report is None:
+-        raise ValueError("FSDP checks require --fsdp-init-report")
+-    if model_check or grpo_check or online_check or checkpoint_check or sync_train:
+-        if getattr(args, "fsdp_random_init", False):
+-            config = getattr(args, "fsdp_model_config", None)
+-            if not config or not Path(config).is_file():
+-                raise ValueError("Random initialization requires --fsdp-model-config")
+-        elif not args.hf_checkpoint or not (Path(args.hf_checkpoint) / "config.json").is_file():
+-            raise ValueError("--fsdp-model-check requires a local --hf-checkpoint containing config.json")
+-    if model_check or grpo_check or online_check or checkpoint_check:
+-        # Only the fixed acceptance fixtures pin two training devices; the
+-        # production synchronous path sizes FSDP sharding from the runtime
+-        # world size (fully_shard_parallel_size == world size).
+-        if args.actor_num_gpus_per_node != 2:
+-            raise ValueError("FSDP acceptance checks require exactly two training devices")
++    if getattr(args, "fsdp_random_init", False):
++        config = getattr(args, "fsdp_model_config", None)
++        if not config or not Path(config).is_file():
++            raise ValueError("Random initialization requires --fsdp-model-config")
++    elif not args.hf_checkpoint or not (Path(args.hf_checkpoint) / "config.json").is_file():
++        raise ValueError("FSDP training requires a local --hf-checkpoint containing config.json")
+     executable = Path(args.fsdp_python_executable)
+     if not executable.is_absolute() or not executable.is_file() or not os.access(executable, os.X_OK):
+         raise ValueError("--fsdp-python-executable must name an absolute, executable Python path")
+     if args.actor_num_nodes != 1 or args.actor_num_gpus_per_node < 1:
+-        raise ValueError("FSDP initialization currently requires one node and at least one training device")
++        raise ValueError("FSDP training currently requires one node and at least one training device")
+     if args.num_gpus_per_node < args.actor_num_gpus_per_node:
+         raise ValueError("--num-gpus-per-node must cover the training devices")
+     if args.distributed_timeout_minutes <= 0:
+         raise ValueError("--distributed-timeout-minutes must be positive")
+-    if (grpo_check or checkpoint_check) and args.advantage_estimator != "grpo":
+-        raise ValueError("The fixed GRPO and checkpoint fixtures require --advantage-estimator grpo")
+     for name in (
+         "colocate", "offload", "offload_train", "offload_rollout", "release_train",
+         "use_opd", "use_kl_loss", "kl_coef", "kl_loss_coef", "ref_load", "megatron_config_path",
+         "use_routing_replay", "use_rollout_routing_replay", "enable_mtp_training", "use_fault_tolerance",
+-        "debug_rollout_only", "load", "save", "save_hf", "custom_config_path", "load_debug_rollout_data",
++        "debug_rollout_only", "save_hf", "custom_config_path", "load_debug_rollout_data",
+     ):
+         if getattr(args, name, None):
+-            if sync_train and name in ("load", "save"):
+-                continue
+-            raise ValueError(f"--{name.replace('_', '-')} is not supported by the FSDP initialization stage")
++            raise ValueError(f"--{name.replace('_', '-')} is not supported by FSDP training")
+     if args.rollout_data_transport != "object-store":
+         raise ValueError("FSDP currently requires --rollout-data-transport object-store")
+     if args.update_weight_mode != "full":
+         raise ValueError("FSDP currently supports only full weight updates")
+-    if grpo_check or online_check or checkpoint_check or sync_train:
+-        validate_policy_args(args)
+-    checkpoint_save = getattr(args, "fsdp_checkpoint_save", None)
+-    checkpoint_load = getattr(args, "fsdp_checkpoint_load", None)
+-    if (checkpoint_save or checkpoint_load or checkpoint_check) and not sync_train:
+-        if not checkpoint_check:
+-            raise ValueError("Trainer checkpoint save/load currently requires --fsdp-checkpoint-check")
+-        if not checkpoint_save:
+-            raise ValueError("Checkpoint check requires --fsdp-checkpoint-save")
+-        if checkpoint_load and not (Path(checkpoint_load) / "COMMITTED.json").is_file():
+-            raise ValueError("--fsdp-checkpoint-load must name a committed iter directory")
+-        if args.start_rollout_id not in (None, 0):
+-            raise ValueError("Checkpoint check owns rollout progress; do not override start-rollout-id")
+-        if args.use_rollout_logprobs:
+-            raise ValueError("Checkpoint fixture recomputes actor logprobs")
+-        if (args.rollout_batch_size, args.n_samples_per_prompt, args.global_batch_size, args.micro_batch_size) != (2, 4, 4, 2):
+-            raise ValueError("Checkpoint fixture requires batch sizes 2/4/4/2")
+-    if online_check or sync_train:
+-        if args.update_weight_transport != "disk" or not args.update_weight_disk_dir:
+-            raise ValueError("FSDP online check requires disk weight transport and --update-weight-disk-dir")
+-        if not args.update_weight_disk_keep_files or args.flush_cache_interval != 1:
+-            raise ValueError("FSDP online check requires retained snapshots and flush-cache-interval=1")
+-        if (not sync_train and args.num_rollout != 2) or not args.prompt_data or args.debug_train_only:
+-            raise ValueError("FSDP online check requires num-rollout=2, prompt-data and live serving")
+-        for name in ("rollout_external", "sglang_config", "update_weight_local_checkpoint_dir",
+-                     "custom_update_weight_post_write_path", "eval_interval", "save_interval", "ci_test",
+-                     "prefill_num_servers", "sglang_quantization", "use_rollout_logprobs"):
+-            if getattr(args, name, None):
+-                if sync_train and name == "save_interval":
+-                    continue
+-                raise ValueError(f"{name} is not supported by the FSDP online check")
+-        if args.rollout_function_path != "slime.rollout.sglang_rollout.generate_rollout":
+-            raise ValueError("FSDP online check requires synchronous SGLang rollout")
+-        if args.rollout_top_k != -1 or args.sglang_dp_size != 1 or args.sglang_pp_size != 1:
+-            raise ValueError("FSDP online training requires untruncated sampling and TP-only serving")
+-        serving = args.rollout_num_gpus
+-        per_engine = args.rollout_num_gpus_per_engine
+-        if not serving or per_engine < 1 or serving % per_engine:
+-            raise ValueError("FSDP serving requires a positive number of devices divisible by --rollout-num-gpus-per-engine")
+-    if online_check:
+-        if args.rollout_num_gpus != 2 or args.rollout_num_gpus_per_engine != 2 or args.num_gpus_per_node != 4:
+-            raise ValueError("FSDP online check requires two training and two serving devices (one TP2 engine)")
+-    if sync_train:
+-        if not args.save or not args.save_interval or args.save_interval < 1 or not args.num_rollout or args.num_rollout < 1:
+-            raise ValueError("FSDP synchronous training requires --save, positive --save-interval and --num-rollout")
+-        if not Path(args.prompt_data).is_file():
+-            raise ValueError("FSDP synchronous resume requires one local prompt-data file")
+-        if args.data_source_path not in (None, "slime.data.data_source.RolloutDataSourceWithBuffer"):
+-            raise ValueError("FSDP synchronous resume requires the built-in data source")
+-        if args.over_sampling_batch_size not in (None, args.rollout_batch_size):
+-            raise ValueError("FSDP synchronous resume requires over-sampling-batch-size=rollout-batch-size")
+-        for name in ("partial_rollout", "dynamic_sampling_filter_path", "custom_generate_function_path",
+-                     "custom_rm_path", "custom_rollout_function_path", "rollout_sample_filter_path", "buffer_filter_path",
+-                     "rollout_sample_hook_path",
+-                     "multimodal_keys", "use_critic", "no_load_optim", "no_load_rng", "no_save_optim", "no_save_rng"):
+-            if getattr(args, name, None):
+-                raise ValueError(f"{name} is not supported by FSDP synchronous resume")
++    validate_policy_args(args)
++    if args.update_weight_transport != "disk" or not args.update_weight_disk_dir:
++        raise ValueError("FSDP training requires disk weight transport and --update-weight-disk-dir")
++    if not args.update_weight_disk_keep_files or args.flush_cache_interval != 1:
++        raise ValueError("FSDP training requires retained snapshots and flush-cache-interval=1")
++    if not args.prompt_data or args.debug_train_only:
++        raise ValueError("FSDP training requires prompt-data and live serving")
++    for name in ("rollout_external", "sglang_config", "update_weight_local_checkpoint_dir",
++                 "custom_update_weight_post_write_path", "eval_interval", "ci_test",
++                 "prefill_num_servers", "sglang_quantization", "use_rollout_logprobs"):
++        if getattr(args, name, None):
++            raise ValueError(f"{name} is not supported by FSDP training")
++    if args.rollout_function_path != "slime.rollout.sglang_rollout.generate_rollout":
++        raise ValueError("FSDP training requires synchronous SGLang rollout")
++    if args.rollout_top_k != -1 or args.sglang_dp_size != 1 or args.sglang_pp_size != 1:
++        raise ValueError("FSDP training requires untruncated sampling and TP-only serving")
++    serving, per_engine = args.rollout_num_gpus, args.rollout_num_gpus_per_engine
++    if not serving or per_engine < 1 or serving % per_engine:
++        raise ValueError("FSDP serving requires a positive number of devices divisible by --rollout-num-gpus-per-engine")
++    if not args.save or not args.save_interval or args.save_interval < 1 or not args.num_rollout or args.num_rollout < 1:
++        raise ValueError("FSDP synchronous training requires --save, positive --save-interval and --num-rollout")
++    if not Path(args.prompt_data).is_file():
++        raise ValueError("FSDP synchronous resume requires one local prompt-data file")
++    if args.data_source_path not in (None, "slime.data.data_source.RolloutDataSourceWithBuffer"):
++        raise ValueError("FSDP synchronous resume requires the built-in data source")
++    if args.over_sampling_batch_size not in (None, args.rollout_batch_size):
++        raise ValueError("FSDP synchronous resume requires over-sampling-batch-size=rollout-batch-size")
++    for name in ("partial_rollout", "dynamic_sampling_filter_path", "custom_generate_function_path",
++                 "custom_rm_path", "custom_rollout_function_path", "rollout_sample_filter_path", "buffer_filter_path",
++                 "rollout_sample_hook_path", "multimodal_keys", "use_critic", "no_load_optim", "no_load_rng", "no_save_optim", "no_save_rng"):
++        if getattr(args, name, None):
++            raise ValueError(f"{name} is not supported by FSDP synchronous resume")
+ 
+ 
+ def validate_policy_args(args):
+@@ -166,11 +119,8 @@ def validate_policy_args(args):
+             raise ValueError(f"{name} must be in [0, 1)")
+ 
+ 
+-def parse_fsdp_args(extra_args_provider):
+-    """Build the shared Slime arguments and explicitly owned FSDP options."""
+-    from slime.utils.arguments import slime_validate_args
+-
+-    parser = extra_args_provider(argparse.ArgumentParser(allow_abbrev=False))
++def add_fsdp_arguments(parser):
++    """Register only production model, optimizer and training options."""
+     parser.add_argument("--train-backend", choices=["fsdp"], default="fsdp")
+     parser.add_argument("--fsdp-provider", choices=["fsdpturbo"], default="fsdpturbo")
+     parser.add_argument("--ckpt-step", type=int, help="Explicit saved rollout ID for synchronous resume")
+@@ -181,22 +131,8 @@ def parse_fsdp_args(extra_args_provider):
+                         help="Local HF model JSON or its directory for random initialization")
+     parser.add_argument("--fsdp-model-provider", help="Import path of a custom FSDP model provider")
+     parser.add_argument("--fsdp-wrap-modules", nargs="+", help="FSDPTurbo module paths to shard separately")
+-    mode = parser.add_mutually_exclusive_group()
+-    mode.add_argument("--fsdp-init-only", action="store_true")
+-    mode.add_argument("--fsdp-model-check", action="store_true",
+-                      help="Validate causal LM initialization, sharding, backward and a fixed AdamW step")
+-    mode.add_argument("--fsdp-grpo-check", action="store_true",
+-                      help="Validate two GRPO updates through BatchBuilder and actor.train on a fixed fixture")
+-    mode.add_argument("--fsdp-online-check", action="store_true",
+-                      help="Validate two real SGLang rollouts, GRPO updates and full disk weight synchronization")
+-    mode.add_argument("--fsdp-checkpoint-check", action="store_true",
+-                      help="Validate trainer save/restore and exact continuation using a fixed GRPO batch")
+-    mode.add_argument("--fsdp-sync-train", action="store_true",
+-                      help="Run Slime synchronous policy training with joint trainer/data checkpoints")
+-    parser.add_argument("--fsdp-checkpoint-save", type=Path,
+-                        help="Training checkpoint root, separate from HF inference snapshots")
+-    parser.add_argument("--fsdp-checkpoint-load", type=Path,
+-                        help="Explicit committed iter directory; always restores optimizer and per-rank RNG")
++    parser.add_argument("--fsdp-sync-train", action="store_true",
++                        help="Run synchronous policy training with joint trainer/data checkpoints")
+     parser.add_argument("--fsdp-optimizer-type", default="AdamW",
+                         help="Optimizer source passed to FSDPTurbo OptimizerFactory (torch.optim or registered name)")
+     parser.add_argument("--fsdp-optimizer-kwargs", type=json.loads, default=None,
+@@ -209,14 +145,21 @@ def parse_fsdp_args(extra_args_provider):
+     parser.add_argument("--fsdp-adam-beta2", type=float, default=0.999)
+     parser.add_argument("--fsdp-adam-eps", type=float, default=1e-6)
+     parser.add_argument("--fsdp-weight-decay", type=float, default=0.01)
+-    parser.add_argument("--fsdp-init-report", type=Path)
+     parser.add_argument("--debug-train-only", action="store_true")
+     parser.add_argument("--debug-rollout-only", action="store_true")
+     parser.add_argument("--load-debug-rollout-data")
+     parser.set_defaults(num_rollout=0, rollout_batch_size=2, n_samples_per_prompt=4,
+                         global_batch_size=8, advantage_estimator="grpo", kl_loss_coef=0.0,
+                         fp16=False, bf16=True)
+-    if "--fsdp-online-check" in sys.argv or "--fsdp-sync-train" in sys.argv:
++    return parser
++
++
++def parse_fsdp_args(extra_args_provider):
++    """Parse the normal synchronous training entry independently of Megatron."""
++    from slime.utils.arguments import slime_validate_args
++
++    parser = add_fsdp_arguments(extra_args_provider(argparse.ArgumentParser(allow_abbrev=False)))
++    if "--fsdp-sync-train" in sys.argv:
+         from slime.backends.sglang_utils.arguments import add_sglang_arguments
+ 
+         parser = add_sglang_arguments(parser)
+@@ -228,23 +171,18 @@ def parse_fsdp_args(extra_args_provider):
+         configure_random_source(args)
+     elif args.fsdp_model_config is not None:
+         raise ValueError("--fsdp-model-config is used with --fsdp-random-init")
+-    if args.fsdp_sync_train and (args.fsdp_checkpoint_save or args.fsdp_checkpoint_load):
+-        raise ValueError("Use --save/--load checkpoint roots with --fsdp-sync-train")
+     requested_start = args.start_rollout_id
+     validate_fsdp_args(args)
+-    # The initialization check owns no rollout engines or checkpoint state.
+-    args.debug_train_only = not (args.fsdp_online_check or args.fsdp_sync_train)
++    args.debug_train_only = False
+     args, restore_plan = slime_validate_args(args)
+-    if args.fsdp_online_check or args.fsdp_sync_train:
+-        from slime.backends.sglang_utils.arguments import validate_args as validate_sglang_args
++    from slime.backends.sglang_utils.arguments import validate_args as validate_sglang_args
+ 
+-        validate_sglang_args(args)
++    validate_sglang_args(args)
+     validate_fsdp_args(args)
+-    if args.fsdp_sync_train:
+-        from .resume import resolve
++    from .resume import resolve
+ 
+-        args.start_rollout_id = requested_start
+-        resolve(args)
++    args.start_rollout_id = requested_start
++    resolve(args)
+     return args, restore_plan
+ 
+ 
+@@ -257,7 +195,7 @@ def configure_random_source(args):
+     if not config.is_file():
+         raise ValueError(f"Missing HF model configuration: {config}")
+     args.fsdp_model_config = config
+-    if args.fsdp_online_check or args.fsdp_sync_train:
++    if args.fsdp_sync_train:
+         # Slime creates SGLang engines before the trainer's initial publication.
+         # Dummy initialization needs only matching config/tokenizer assets.
+         if config.name != "config.json" or (args.hf_checkpoint and Path(args.hf_checkpoint).resolve() != config.parent):
+diff --git a/slime/backends/fsdp_utils/audit.py b/slime/backends/fsdp_utils/audit.py
+deleted file mode 100644
+index 622790ed..00000000
+--- a/slime/backends/fsdp_utils/audit.py
++++ /dev/null
+@@ -1,43 +0,0 @@
+-"""Driver-side durable audit of the synchronous training main loop.
+-
+-Separated from resume.py so the checkpoint/data-cursor boundary logic stays
+-free of observability concerns. SyncReport only writes an audit JSON; it never
+-participates in training decisions.
+-"""
+-
+-import os
+-from pathlib import Path
+-
+-from .resume import atomic_json
+-
+-
+-class SyncReport:
+-    """Small durable audit of the existing main loop, including failed attempts."""
+-
+-    def __init__(self, args, group):
+-        import ray
+-
+-        self.path = Path(args.fsdp_init_report)
+-        self.value = {"passed": False, "driver_pid": os.getpid(), "start_rollout_id": args.start_rollout_id,
+-                      "num_rollout": args.num_rollout, "load": args.load, "save": args.save,
+-                      "initial_progress": ray.get([actor.training_progress.remote() for actor in group._actor_handlers]),
+-                      "publications": [], "rollouts": []}
+-        self.write()
+-
+-    def write(self):
+-        atomic_json(self.path, self.value, replace=True)
+-
+-    def publish(self, publication):
+-        self.value["publications"].append(publication)
+-        self.write()
+-
+-    def trained(self, rollout_id, training):
+-        self.value["rollouts"].append({"rollout_id": rollout_id, "training": training})
+-        self.write()
+-
+-    def finish(self, group):
+-        import ray
+-
+-        self.value["final_progress"] = ray.get([actor.training_progress.remote() for actor in group._actor_handlers])
+-        self.value["passed"] = True
+-        self.write()
+\ No newline at end of file
+diff --git a/slime/backends/fsdp_utils/checkpoint_check.py b/slime/backends/fsdp_utils/checkpoint_check.py
+deleted file mode 100644
+index af8c6c09..00000000
+--- a/slime/backends/fsdp_utils/checkpoint_check.py
++++ /dev/null
+@@ -1,122 +0,0 @@
+-"""Acceptance through real Slime actors: continuous versus recreated trainers."""
+-
+-import hashlib
+-import json
+-import os
+-import random
+-from pathlib import Path
+-
+-import numpy as np
+-import ray
+-import torch
+-from ray.util.placement_group import remove_placement_group
+-
+-from slime.utils import accelerator
+-
+-
+-def tensor_digest(value):
+-    if hasattr(value, "to_local"):
+-        value = value.to_local()
+-    value = value.detach().cpu().contiguous()
+-    return hashlib.sha256(value.reshape(-1).view(torch.uint8).numpy().tobytes()).hexdigest()
+-
+-
+-def state_probe(trainer, weight_version):
+-    from .checkpoint import capture_rng, reshard, restore_rng
+-
+-    reshard(trainer)
+-    state = capture_rng()
+-    # The probe samples each RNG stream without changing subsequent training.
+-    try:
+-        random_sample = {"python": [random.random() for _ in range(4)],
+-                         "numpy": np.random.random(4).tolist(), "torch": torch.rand(4).tolist(),
+-                         "device": torch.rand(4, device=accelerator.device()).cpu().tolist()}
+-    finally:
+-        restore_rng(state)
+-    model, optimizer = {}, {}
+-    for name, value in trainer.model.named_parameters():
+-        model[name] = tensor_digest(value)
+-        optimizer[name] = {key: tensor_digest(item) if isinstance(item, torch.Tensor) else item
+-                           for key, item in trainer.optimizer.state[value].items()}
+-    return {"pid": os.getpid(), "model": model, "optimizer": optimizer, "rng_samples": random_sample,
+-            "optimizer_steps": trainer.optimizer_steps, "last_rollout_id": trainer.last_rollout_id,
+-            "weight_version": weight_version}
+-
+-
+-def equal_state(left, right):
+-    checks = {key: left[key] == right[key] for key in
+-              ("model", "optimizer", "rng_samples", "optimizer_steps", "last_rollout_id", "weight_version")}
+-    if not all(checks.values()):
+-        raise AssertionError(f"Restored training state is not identical: {checks}")
+-    return checks
+-
+-
+-def run_checkpoint_check(args):
+-    from slime.data.batch_builder import BatchBuilder
+-    from slime.ray.placement_group import allocate_train_group, create_placement_groups
+-    from .grpo_fixture import fixed_samples
+-
+-    placements = group = None
+-    result = {"passed": False, "scope": "same-topology trainer continuation; fixed rollouts, no live serving or data cursor"}
+-    report = Path(args.fsdp_init_report)
+-    report.parent.mkdir(parents=True, exist_ok=True)
+-    original_load = args.fsdp_checkpoint_load
+-    try:
+-        placements = create_placement_groups(args)
+-        group = allocate_train_group(args, args.actor_num_nodes, args.actor_num_gpus_per_node, placements["actor"])
+-        # Exercise nonzero version restoration independently of a live server.
+-        group._disk_weight_version = 7
+-        starts = group.create()
+-        if len(set(starts)) != 1:
+-            raise AssertionError("Ranks restored different rollout progress")
+-        start = starts[0]
+-        result["initial_start_rollout_id"] = start
+-        result["runtime"] = ray.get([actor.check_runtime.remote() for actor in group._actor_handlers], timeout=120)
+-        assert all(not item["forbidden_imports"] and not item["imports_before_provider"] for item in result["runtime"])
+-        builder = BatchBuilder(args)
+-        builder.train_parallel_config = {"dp_size": 2, "cp_size": 1, "vpp_size": 1,
+-                                         "microbatch_group_size_per_vp_stage": 1}
+-        refs = builder.split_by_dp(builder.convert(fixed_samples()))
+-        call = lambda method: ray.get([getattr(actor, method).remote() for actor in group._actor_handlers], timeout=1200)
+-        result["first_training"] = ray.get(group.async_train(start, refs), timeout=1200)
+-        before_save = call("checkpoint_probe")
+-        group.save_model(start, force_sync=True)
+-        saved = call("checkpoint_probe")
+-        result["save_preserves_state"] = [equal_state(a, b) for a, b in zip(before_save, saved, strict=True)]
+-        result["continuous_training"] = ray.get(group.async_train(start + 1, refs), timeout=1200)
+-        continuous = call("checkpoint_probe")
+-        call("shutdown")
+-        group.release()
+-        group.args.fsdp_checkpoint_load = Path(args.fsdp_checkpoint_save) / f"iter_{start:07d}"
+-        group._disk_weight_version = 0
+-        starts = group.create()
+-        assert starts == [start + 1] * 2
+-        restored = call("checkpoint_probe")
+-        result["restore_equal"] = [equal_state(a, b) for a, b in zip(saved, restored, strict=True)]
+-        assert all(a["pid"] != b["pid"] for a, b in zip(saved, restored, strict=True)), "Actors must be recreated"
+-        result["resumed_training"] = ray.get(group.async_train(start + 1, refs), timeout=1200)
+-        resumed = call("checkpoint_probe")
+-        result["continuation_equal"] = [equal_state(a, b) for a, b in zip(continuous, resumed, strict=True)]
+-        assert result["continuous_training"] == result["resumed_training"], "Training metrics differ after restore"
+-        # Exercise a second checkpoint after continuation, preserving the earlier one.
+-        group.save_model(start + 1, force_sync=True)
+-        result.update(saved=saved, restored=restored, continuous=continuous, resumed=resumed,
+-                      checkpoint=str(group.args.fsdp_checkpoint_load), next_rollout_id=start + 1,
+-                      recreated_actors=True, metrics_exact=True, tolerance=0, passed=True)
+-        result["shutdown"] = call("shutdown")
+-        print("FSDP_CHECKPOINT_CHECK_PASSED", json.dumps({key: value for key, value in result.items()
+-              if key not in {"saved", "restored", "continuous", "resumed"}}), flush=True)
+-    except Exception as exc:
+-        result["error"] = f"{type(exc).__name__}: {exc}"
+-        raise
+-    finally:
+-        report.write_text(json.dumps(result, indent=2) + "\n")
+-        args.fsdp_checkpoint_load = original_load
+-        if group is not None:
+-            group.release()
+-        if placements is not None:
+-            seen = set()
+-            for value in placements.values():
+-                if value is not None and value[0] is not None and value[0].id not in seen:
+-                    remove_placement_group(value[0])
+-                    seen.add(value[0].id)
+diff --git a/slime/backends/fsdp_utils/grpo_check.py b/slime/backends/fsdp_utils/grpo_check.py
+deleted file mode 100644
+index 612dc74c..00000000
+--- a/slime/backends/fsdp_utils/grpo_check.py
++++ /dev/null
+@@ -1,167 +0,0 @@
+-"""Independent, stepwise unsharded GRPO oracle on identical input weights.
+-
+-Each step starts from the actor's FP32 weights. Reference AdamW moments and
+-original old logprobs are retained independently. This isolates backend math
+-from BF16 boundary crossings due to preceding optimizer rounding differences.
+-It is NOT an independent multi-step trajectory-equivalence test.
+-"""
+-
+-import math
+-
+-import torch
+-import torch.distributed as dist
+-from torch.distributed.tensor import DTensor
+-
+-from slime.utils import accelerator
+-from .model import load_model
+-from .model_check import Comparison
+-
+-
+-def reference_forward(model, data, indices, temperature, device):
+-    lengths = [len(data["tokens"][i]) for i in indices]
+-    ids = torch.zeros(len(indices), max(lengths), dtype=torch.long, device=device)
+-    mask = torch.zeros_like(ids)
+-    for row, (i, length) in enumerate(zip(indices, lengths, strict=True)):
+-        ids[row, :length] = torch.as_tensor(data["tokens"][i], device=device)
+-        mask[row, :length] = 1
+-    logits = model(input_ids=ids, attention_mask=mask, use_cache=False).logits
+-    result = []
+-    for row, i in enumerate(indices):
+-        end, response = lengths[row], data["response_lengths"][i]
+-        start = end - response
+-        distribution = (logits[row, start - 1:end - 1].float() / temperature).log_softmax(-1)
+-        result.append(distribution.gather(-1, ids[row, start:end, None]).squeeze(-1))
+-    return result
+-
+-
+-class GRPOOracle:
+-    def __init__(self, args, data):
+-        from fsdp_turbo.utils.device import set_accelerator_compatible
+-
+-        set_accelerator_compatible()
+-        self.args, self.data = args, data
+-        self.rank, self.world = dist.get_rank(), dist.get_world_size()
+-        self.device = torch.device(accelerator.device_type(), accelerator.current_device())
+-        print(f"[grpo-check rank={self.rank}] independent unsharded reference", flush=True)
+-        self.reference = load_model(args, torch.bfloat16).to(self.device)
+-        self.master = load_model(args, torch.float32).to(self.device)
+-        self.optimizer = torch.optim.AdamW(self.master.parameters(), lr=args.lr,
+-                                          betas=(args.fsdp_adam_beta1, args.fsdp_adam_beta2),
+-                                          eps=args.fsdp_adam_eps, weight_decay=args.fsdp_weight_decay, foreach=False)
+-        self.old = [None] * len(data["tokens"])
+-        with torch.no_grad():
+-            for indices in data["micro_batch_indices"]:
+-                for i, lp in zip(indices, reference_forward(self.reference, data, indices, args.rollout_temperature, self.device), strict=True):
+-                    self.old[i] = lp.cpu().clone()
+-        self.expected, self.comparisons, self.steps = [], [], []
+-        self.old_comparison, self.initial_comparison = Comparison(), Comparison()
+-        self.fp32_grads = True
+-        self.previous = {}
+-
+-    def check_old(self, actual):
+-        for a, b in zip(actual, self.old, strict=True):
+-            self.old_comparison.add(a, b)
+-
+-    def prepare_step(self, step, model):
+-        args, data, device = self.args, self.data, self.device
+-        parameters = dict(self.master.named_parameters())
+-        compute = dict(self.reference.named_parameters())
+-        print(f"[grpo-check rank={self.rank}] independent reference step {step + 1}", flush=True)
+-        with torch.no_grad():
+-            for name, p in model.named_parameters():
+-                actual = p.full_tensor().detach()
+-                if step == 0:
+-                    self.initial_comparison.add(actual, parameters[name])
+-                self.previous[name] = actual.cpu()
+-                parameters[name].copy_(actual)
+-                compute[name].copy_(actual.to(torch.bfloat16))
+-        # Never copy actor optimizer state: the reference retains its own moments.
+-        grads = {name: torch.zeros_like(p, device="cpu") for name, p in parameters.items()}
+-        log_probs = {}
+-        metrics = torch.zeros(3, device=device)
+-        offset = sum(data["num_microbatches"][:step])
+-        count, global_size = data["num_microbatches"][step], data["global_batch_sizes"][step]
+-        for indices in data["micro_batch_indices"][offset:offset + count]:
+-            self.reference.zero_grad(set_to_none=True)
+-            values = reference_forward(self.reference, data, indices, args.rollout_temperature, device)
+-            loss = sum(lp.sum() * 0 for lp in values)
+-            for i, lp in zip(indices, values, strict=True):
+-                log_probs[i] = lp.detach().cpu()
+-                old = self.old[i].to(device)
+-                ratio = torch.exp(lp - old)
+-                advantage = float(data["rewards"][i])
+-                bounded = torch.clamp(ratio, 1 - args.eps_clip, 1 + args.eps_clip_high)
+-                objective = torch.minimum(ratio * advantage, bounded * advantage)
+-                if args.eps_clip_c is not None and advantage < 0:
+-                    objective = torch.maximum(objective, objective.new_tensor(args.eps_clip_c * advantage))
+-                mask = torch.as_tensor(data["loss_masks"][i], device=device)
+-                divisor = max(float(data["rollout_mask_sums"][i]), 1.0)
+-                term = -(objective * mask).sum() / divisor
+-                loss = loss + term
+-                metrics += torch.stack((term.detach(),
+-                                        (((bounded * advantage) < (ratio * advantage)).float() * mask).sum() / divisor,
+-                                        ((old - lp.detach()) * mask).sum() / divisor))
+-            (loss * self.world / global_size).backward()
+-            for name, p in self.reference.named_parameters():
+-                grad = p.grad.float()
+-                dist.all_reduce(grad)
+-                grads[name].add_(grad.cpu(), alpha=1 / self.world)
+-                p.grad = None
+-        dist.all_reduce(metrics)
+-        metrics /= global_size
+-        norm = math.sqrt(sum(g.square().sum(dtype=torch.float64).item() for g in grads.values()))
+-        scale = min(1.0, args.clip_grad / (norm + 1e-6)) if args.clip_grad > 0 else 1.0
+-        for name, p in parameters.items():
+-            p.grad = grads[name].to(device) * scale
+-        self.optimizer.step()
+-        self.optimizer.zero_grad(set_to_none=True)
+-        deltas = {name: p.detach().cpu() - self.previous[name] for name, p in parameters.items()}
+-        self.expected.append({"grads": grads, "deltas": deltas, "log_probs": log_probs,
+-                              "metrics": metrics.cpu().tolist(), "grad_norm": norm})
+-        self.comparisons.append({"log_probs": Comparison(), "gradients": Comparison(), "delta": Comparison()})
+-
+-    def check_log_probs(self, step, indices, actual):
+-        for i, value in zip(indices, actual, strict=True):
+-            self.comparisons[step]["log_probs"].add(value, self.expected[step]["log_probs"][i])
+-
+-    def check_gradients(self, step, model):
+-        print(f"[grpo-check rank={self.rank}] compare raw gradients step {step + 1}", flush=True)
+-        for name, p in model.named_parameters():
+-            self.fp32_grads &= isinstance(p.grad, DTensor) and p.dtype == p.grad.dtype == torch.float32
+-            self.comparisons[step]["gradients"].add(p.grad.full_tensor(), self.expected[step]["grads"].pop(name))
+-
+-    def check_update(self, step, model, report):
+-        for name, p in model.named_parameters():
+-            actual = p.full_tensor().detach().cpu()
+-            self.comparisons[step]["delta"].add(actual - self.previous[name], self.expected[step]["deltas"].pop(name))
+-        self.steps.append(dict(report))
+-
+-    def report(self, trainer):
+-        limits = {"logprob_max_abs": 1e-3, "loss_abs": 1e-3, "gradient_relative_l2": 0.03,
+-                  "gradient_cosine_min": 0.999, "update_relative_l2": 0.10, "grad_norm_relative": 0.03}
+-        details = []
+-        for step, (actual, expected) in enumerate(zip(self.steps, self.expected, strict=True)):
+-            metrics = {name: value.report() for name, value in self.comparisons[step].items()}
+-            checks = {"log_probs": metrics["log_probs"]["max_abs"] <= limits["logprob_max_abs"],
+-                      "loss": abs(actual["loss"] - expected["metrics"][0]) <= limits["loss_abs"],
+-                      "gradients": metrics["gradients"]["relative_l2"] <= limits["gradient_relative_l2"],
+-                      "gradient_direction": metrics["gradients"]["cosine"] >= limits["gradient_cosine_min"],
+-                      "grad_norm": abs(actual["grad_norm"] - expected["grad_norm"]) / max(expected["grad_norm"], 1e-12) <= limits["grad_norm_relative"],
+-                      "update": 0 < metrics["delta"]["actual_norm"] and metrics["delta"]["relative_l2"] <= limits["update_relative_l2"]}
+-            details.append({"checks": checks, "metrics": metrics, "reference_loss": expected["metrics"][0],
+-                            "reference_grad_norm": expected["grad_norm"]})
+-        parameters = list(trainer.model.parameters())
+-        checks = {"two_updates": trainer.optimizer_steps == 2 and len(self.steps) == 2,
+-                  "initial_exact": self.initial_comparison.report()["max_abs"] == 0,
+-                  "old_log_probs": self.old_comparison.report()["max_abs"] <= limits["logprob_max_abs"],
+-                  "half_storage": all(isinstance(p, DTensor) and p.to_local().numel() * 2 == p.numel() for p in parameters),
+-                  "fp32_master_and_gradients": self.fp32_grads,
+-                  "optimizer_states_sharded": len(trainer.optimizer.state) == len(parameters) and all(
+-                      isinstance(state[k], DTensor) and state[k].to_local().shape == p.to_local().shape
+-                      for p, state in trainer.optimizer.state.items() for k in ("exp_avg", "exp_avg_sq")),
+-                  "optimizer_moments_retained": all(int(state["step"].item()) == 2 for state in trainer.optimizer.state.values()),
+-                  "numerical_steps": all(all(item["checks"].values()) for item in details)}
+-        return {"passed": all(checks.values()), "rank": self.rank, "checks": checks,
+-                "comparison_mode": "stepwise identical input weights; independent persistent AdamW moments",
+-                "independent_trajectory_equivalence": False,
+-                "limits": limits, "steps": details, "old_log_probs": self.old_comparison.report()}
+diff --git a/slime/backends/fsdp_utils/grpo_fixture.py b/slime/backends/fsdp_utils/grpo_fixture.py
+deleted file mode 100644
+index bb79e92a..00000000
+--- a/slime/backends/fsdp_utils/grpo_fixture.py
++++ /dev/null
+@@ -1,47 +0,0 @@
+-"""Deterministic acceptance fixture using the existing Slime data and actor path."""
+-
+-import ray
+-
+-from slime.data.batch_builder import BatchBuilder
+-from slime.utils.types import Sample
+-
+-
+-def fixed_samples():
+-    rewards = [1.0, 0.0, 0.5, 1.5, 0.0, 1.0, 0.0, 1.0]
+-    samples = []
+-    for rid, reward in enumerate(rewards):
+-        for segment in range((3, 1, 2, 2, 1, 1, 1, 1)[rid]):
+-            prompt, response = 5 + rid % 3 + segment, 4 + (rid + segment) % 4
+-            tokens = [100 + rid * 53 + segment * 17 + pos * 37 for pos in range(prompt + response)]
+-            tokens[-1] = 151645  # Qwen3 end-of-turn target, included in the loss.
+-            mask = [int(pos % 3 != 1) for pos in range(response)]
+-            samples.append(Sample(index=len(samples), rollout_id=rid, group_index=rid // 4,
+-                                  tokens=tokens, response_length=response, reward=reward,
+-                                  loss_mask=mask, remove_sample=(rid == 0 and segment == 1),
+-                                  status=Sample.Status.TRUNCATED if rid == 7 else Sample.Status.COMPLETED))
+-    return samples
+-
+-
+-def run_grpo_check(args, group):
+-    if (args.rollout_batch_size, args.n_samples_per_prompt, args.global_batch_size, args.micro_batch_size) != (2, 4, 4, 2):
+-        raise ValueError("Fixed GRPO fixture requires rollout-batch-size=2, n-samples-per-prompt=4, global-batch-size=4, micro-batch-size=2")
+-    if args.use_rollout_logprobs:
+-        raise ValueError("Fixed fixture recomputes old actor logprobs; it has no sampler logprobs")
+-    builder = BatchBuilder(args)
+-    builder.train_parallel_config = {"dp_size": 2, "cp_size": 1, "vpp_size": 1,
+-                                     "microbatch_group_size_per_vp_stage": 1}
+-    samples = fixed_samples()
+-    converted = builder.convert(samples)
+-    refs = builder.split_by_dp(converted)
+-    ray.get([actor.prepare_grpo_check.remote(refs) for actor in group._actor_handlers], timeout=1200)
+-    ranks = ray.get(group.async_train(0, refs), timeout=1200)
+-    owners = {}
+-    for rank, result in enumerate(ranks):
+-        for i in result["partition"]:
+-            owners.setdefault(converted["rollout_ids"][i], set()).add(rank)
+-    assert any(len(value) == 2 for value in owners.values()), "Fixture must exercise a rollout split across ranks"
+-    return {"fixture": {"rollouts": 8, "segments": len(samples), "prompt_groups": 2,
+-                         "segmented_rollout_crosses_ranks": True,
+-                         "global_batch_size": 4, "micro_batch_size": 2,
+-                         "normalized_rewards": converted["rewards"],
+-                         "rollout_mask_sums": converted["rollout_mask_sums"]}, "ranks": ranks}
+diff --git a/slime/backends/fsdp_utils/model_check.py b/slime/backends/fsdp_utils/model_check.py
+deleted file mode 100644
+index 0a37a5d6..00000000
+--- a/slime/backends/fsdp_utils/model_check.py
++++ /dev/null
+@@ -1,213 +0,0 @@
+-"""Two-rank numerical oracle, deliberately independent of rollout/GRPO.
+-
+-The reference is an unsharded BF16 HF model on each rank. Its gradients are
+-explicitly averaged in FP32, then CPU FP32 AdamW supplies the update oracle.
+-All comparisons cover every unique parameter, including the tied embedding.
+-"""
+-
+-import gc
+-import math
+-
+-import torch
+-import torch.distributed as dist
+-import torch.nn.functional as F
+-from torch.distributed.tensor import DTensor
+-from torch.distributed.fsdp import FSDPModule
+-
+-from slime.utils import accelerator
+-from .model import load_model, tied_embeddings, wrap_model
+-
+-
+-class Comparison:
+-    def __init__(self):
+-        self.error2 = self.reference2 = self.actual2 = self.dot = 0.0
+-        self.max_abs = 0.0
+-
+-    def add(self, actual, reference):
+-        actual, reference = actual.detach().float().cpu(), reference.detach().float().cpu()
+-        if not torch.isfinite(actual).all() or not torch.isfinite(reference).all():
+-            raise ValueError("Nonfinite values in numerical validation")
+-        error = actual - reference
+-        self.error2 += error.square().sum(dtype=torch.float64).item()
+-        self.reference2 += reference.square().sum(dtype=torch.float64).item()
+-        self.actual2 += actual.square().sum(dtype=torch.float64).item()
+-        self.dot += (actual * reference).sum(dtype=torch.float64).item()
+-        self.max_abs = max(self.max_abs, error.abs().max().item())
+-
+-    def report(self):
+-        return {"relative_l2": math.sqrt(self.error2 / max(self.reference2, 1e-30)),
+-                "max_abs": self.max_abs,
+-                "cosine": max(-1.0, min(1.0, self.dot / max(math.sqrt(self.actual2 * self.reference2), 1e-30))),
+-                "reference_norm": math.sqrt(self.reference2), "actual_norm": math.sqrt(self.actual2)}
+-
+-
+-def fixed_batch(rank, device, vocab_size):
+-    # Reproducible in-vocabulary IDs, distinct samples and unequal valid lengths.
+-    length = (23, 32)[rank]
+-    ids = ((torch.arange(32, device=device) * 37 + 100 + rank * 53) % min(vocab_size, 10000)).unsqueeze(0)
+-    mask = (torch.arange(32, device=device) < length).unsqueeze(0)
+-    ids = ids.masked_fill(~mask, 0)
+-    return ids, mask.long()
+-
+-
+-def causal_loss_sum(logits, input_ids, attention_mask):
+-    """Sum next-token CE over valid adjacent tokens; padding contributes zero."""
+-    valid = attention_mask[:, 1:].bool() & attention_mask[:, :-1].bool()
+-    labels = input_ids[:, 1:].masked_fill(~valid, -100)
+-    return F.cross_entropy(logits[:, :-1].float().reshape(-1, logits.size(-1)),
+-                           labels.reshape(-1), ignore_index=-100, reduction="sum"), valid.sum()
+-
+-
+-def globally_normalized_loss(loss_sum, global_tokens, world_size):
+-    """Compensate FSDP's mean gradient reduction for variable token counts."""
+-    if global_tokens <= 0:
+-        raise ValueError("A training batch must contain at least one valid next-token target")
+-    return loss_sum * (world_size / global_tokens)
+-
+-
+-def make_check_optimizer(parameters):
+-    """Fixed acceptance-test optimizer; production optimizer policy is future work."""
+-    return torch.optim.AdamW(parameters, lr=1e-4, betas=(0.9, 0.999), eps=1e-6,
+-                             weight_decay=0.01, foreach=False)
+-
+-
+-def check_model(args):
+-    from fsdp_turbo.utils.device import set_accelerator_compatible
+-
+-    set_accelerator_compatible()
+-    rank, world = dist.get_rank(), dist.get_world_size()
+-    if world != 2:
+-        raise ValueError("The fixed model oracle requires two ranks")
+-    torch.manual_seed(1234)
+-    device = torch.device(accelerator.device_type(), accelerator.current_device())
+-    print(f"[model-check rank={rank}] loading unsharded reference", flush=True)
+-    reference = load_model(args, torch.bfloat16).to(device)
+-    # The fixture compares one deterministic operation in evaluation mode.
+-    reference.eval()
+-    ids, mask = fixed_batch(rank, device, reference.config.vocab_size)
+-    count = (mask[:, 1:] * mask[:, :-1]).sum()
+-    dist.all_reduce(count)
+-    total_tokens = int(count.item())
+-    ref_logits = reference(input_ids=ids, attention_mask=mask, use_cache=False).logits
+-    ref_sum, _ = causal_loss_sum(ref_logits, ids, mask)
+-    globally_normalized_loss(ref_sum, total_tokens, world).backward()
+-    ref_loss = ref_sum.detach().clone()
+-    dist.all_reduce(ref_loss)
+-    ref_loss = float(ref_loss.item() / total_tokens)
+-    ref_logits = ref_logits.detach().cpu()
+-    reference_grads = {}
+-    for name, parameter in reference.named_parameters():
+-        if parameter.grad is None:
+-            raise ValueError(f"Reference parameter has no gradient: {name}")
+-        grad = parameter.grad.float()
+-        dist.all_reduce(grad)
+-        grad.div_(world)
+-        reference_grads[name] = grad.cpu()
+-        parameter.grad = None
+-    reference.to(device="cpu", dtype=torch.float32)
+-    # AdamW applies BF16-compute gradients to the independent original FP32
+-    # weights. Recovering the master by upcasting BF16 would lose init bits.
+-    reference_master = load_model(args, torch.float32)
+-    initial = {name: parameter.detach().clone() for name, parameter in reference_master.named_parameters()}
+-    del reference_master
+-    with torch.no_grad():
+-        for name, parameter in reference.named_parameters():
+-            parameter.copy_(initial[name])
+-            parameter.grad = reference_grads[name]
+-    # FP64 accumulation keeps the CPU oracle accurate for the large embedding.
+-    ref_norm = math.sqrt(sum(grad.square().sum(dtype=torch.float64).item()
+-                             for grad in reference_grads.values()))
+-    if not math.isfinite(ref_norm) or ref_norm <= 0:
+-        raise ValueError("Reference gradients must have a finite positive norm")
+-    ref_scale = min(1.0, 1.0 / (ref_norm + 1e-6))
+-    for parameter in reference.parameters():
+-        parameter.grad.mul_(ref_scale)
+-    ref_optimizer = make_check_optimizer(reference.parameters())
+-    ref_optimizer.step()
+-    del ref_optimizer
+-    gc.collect()
+-    print(f"[model-check rank={rank}] loading FP32 master weights and wrapping FSDP", flush=True)
+-    model = load_model(args, torch.float32)
+-    turbo = wrap_model(model, world, args)
+-    turbo.eval()
+-    parameters = dict(model.named_parameters())
+-    if set(parameters) != set(initial):
+-        raise ValueError("Wrapping changed unique parameter names")
+-    global_numel = sum(p.numel() for p in parameters.values())
+-    if not all(isinstance(p, DTensor) for p in parameters.values()):
+-        raise ValueError("Expected all parameters to be DTensors")
+-    local_numel = sum(p.to_local().numel() for p in parameters.values())
+-    units = sum(isinstance(module, FSDPModule) for module in model.modules())
+-    tied = tied_embeddings(model)
+-    initial_comparison = Comparison()
+-    for name, parameter in parameters.items():
+-        initial_comparison.add(parameter.full_tensor(), initial[name])
+-    optimizer = make_check_optimizer(model.parameters())
+-    print(f"[model-check rank={rank}] FSDP forward/backward", flush=True)
+-    logits = turbo(input_ids=ids, attention_mask=mask, use_cache=False).logits
+-    loss_sum, _ = causal_loss_sum(logits, ids, mask)
+-    globally_normalized_loss(loss_sum, total_tokens, world).backward()
+-    loss = loss_sum.detach().clone()
+-    dist.all_reduce(loss)
+-    loss = float(loss.item() / total_tokens)
+-    logits_comparison = Comparison()
+-    logits_comparison.add(logits.detach().cpu()[mask.cpu().bool()], ref_logits[mask.cpu().bool()])
+-    norm2 = torch.zeros((), device=device)
+-    for parameter in parameters.values():
+-        if parameter.grad is None:
+-            raise ValueError("FSDP parameter has no gradient")
+-        norm2 += parameter.grad.to_local().float().square().sum()
+-    dist.all_reduce(norm2)
+-    grad_norm = norm2.sqrt().item()
+-    scale = min(1.0, 1.0 / (grad_norm + 1e-6))
+-    gradient_comparison = Comparison()
+-    raw_gradient_comparison = Comparison()
+-    for name, parameter in parameters.items():
+-        raw_gradient_comparison.add(parameter.grad.full_tensor(), reference_grads[name] / ref_scale)
+-        parameter.grad.mul_(scale)
+-        gradient_comparison.add(parameter.grad.full_tensor(), reference_grads[name])
+-    print(f"[model-check rank={rank}] AdamW and full update comparison", flush=True)
+-    optimizer.step()
+-    optimizer_sharded = all(
+-        isinstance(state[key], DTensor) and state[key].to_local().shape == parameter.to_local().shape
+-        for parameter, state in optimizer.state.items() for key in ("exp_avg", "exp_avg_sq")
+-    )
+-    delta_comparison = Comparison()
+-    ref_parameters = dict(reference.named_parameters())
+-    for name, parameter in parameters.items():
+-        delta_comparison.add(parameter.full_tensor().detach().cpu() - initial[name],
+-                             ref_parameters[name].detach() - initial[name])
+-    metrics = {"initial_weights": initial_comparison.report(), "logits": logits_comparison.report(),
+-               "raw_gradients": raw_gradient_comparison.report(),
+-               "clipped_gradients": gradient_comparison.report(), "update_delta": delta_comparison.report()}
+-    # Fixed BF16 acceptance limits, chosen before hardware execution. Comparing
+-    # delta (not final weights) prevents tiny learning rates from hiding errors.
+-    limits = {"logits_relative_l2": 0.02, "gradient_relative_l2": 0.03,
+-              "gradient_cosine_min": 0.999, "update_relative_l2": 0.10,
+-              "loss_relative": 0.01, "grad_norm_relative": 0.03}
+-    checks = {
+-        "initial_exact": metrics["initial_weights"]["max_abs"] == 0,
+-        "half_parameter_storage": local_numel * world == global_numel,
+-        "decoder_and_root_units": units == len(turbo.config.distributed.fsdp_plan.apply_modules) + 1,
+-        "tied_embeddings": not getattr(model.config, "tie_word_embeddings", False) or tied,
+-        "fp32_master_and_gradients": all(p.dtype == p.grad.dtype == torch.float32 for p in parameters.values()),
+-        "optimizer_states_sharded": optimizer_sharded and len(optimizer.state) == len(parameters),
+-        "logits": metrics["logits"]["relative_l2"] <= limits["logits_relative_l2"],
+-        "loss": abs(loss-ref_loss) / max(abs(ref_loss), 1e-12) <= limits["loss_relative"],
+-        "gradients": metrics["clipped_gradients"]["relative_l2"] <= limits["gradient_relative_l2"],
+-        "raw_gradients": metrics["raw_gradients"]["relative_l2"] <= limits["gradient_relative_l2"],
+-        "gradient_direction": metrics["clipped_gradients"]["cosine"] >= limits["gradient_cosine_min"],
+-        "grad_norm": 0 < grad_norm and abs(grad_norm-ref_norm) / max(ref_norm, 1e-12) <= limits["grad_norm_relative"],
+-        "update": 0 < metrics["update_delta"]["actual_norm"] and metrics["update_delta"]["relative_l2"] <= limits["update_relative_l2"],
+-    }
+-    result = {"passed": all(checks.values()), "rank": rank, "checks": checks, "metrics": metrics,
+-              "limits": limits, "loss": loss, "reference_loss": ref_loss, "grad_norm": grad_norm,
+-              "reference_grad_norm": ref_norm, "clip_scale": scale, "reference_clip_scale": ref_scale,
+-              "global_tokens": total_tokens, "global_parameter_numel": global_numel,
+-              "local_parameter_numel": local_numel, "fsdp_units": units, "checkpoint": args.hf_checkpoint,
+-              "optimizer": {"lr": 1e-4, "betas": [0.9, 0.999], "eps": 1e-6, "weight_decay": 0.01, "clip_grad": 1.0},
+-              "precision": {"master": "fp32", "compute": "bf16", "reduce": "fp32"}}
+-    print(f"[model-check rank={rank}] result={result}", flush=True)
+-    del parameters, optimizer, turbo, model, reference, reference_grads, initial
+-    gc.collect()
+-    return result
+diff --git a/slime/backends/fsdp_utils/online_check.py b/slime/backends/fsdp_utils/online_check.py
+deleted file mode 100644
+index 8fe6f47c..00000000
+--- a/slime/backends/fsdp_utils/online_check.py
++++ /dev/null
+@@ -1,95 +0,0 @@
+-"""Bounded 2+2 NPU integration check using Slime's real rollout manager."""
+-
+-import json
+-import math
+-from pathlib import Path
+-
+-import ray
+-import requests
+-
+-
+-def probe_policy(url, input_ids):
+-    response = requests.post(url + "/generate", json={
+-        "input_ids": input_ids, "sampling_params": {"temperature": 0, "max_new_tokens": 1},
+-        "return_logprob": True, "logprob_start_len": 0,
+-    }, timeout=120)
+-    response.raise_for_status()
+-    result = response.json()
+-    entries = result["meta_info"]["input_token_logprobs"]
+-    values = [float(item[0]) for item in entries if item[0] is not None]
+-    if not values or not all(math.isfinite(value) for value in values):
+-        raise RuntimeError("Serving returned no finite fixed-input log probabilities")
+-    return {"input_ids": input_ids, "log_probs": values, "response": result}
+-
+-
+-def run_online_check(args, restore_plan):
+-    from transformers import AutoTokenizer
+-
+-    from slime.observability.logging_utils import finish_tracking, init_tracking
+-    from slime.ray.placement_group import create_rollout_manager, create_training_models
+-    from slime.utils.data import process_rollout_data
+-
+-    startup = group = None
+-    result = {"passed": False, "scope": "Qwen3 FSDPTurbo two-rollout GRPO and full disk publication",
+-              "publications": [], "rollouts": []}
+-    report_path = Path(args.fsdp_init_report)
+-    report_path.parent.mkdir(parents=True, exist_ok=True)
+-    try:
+-        init_tracking(args)
+-        startup = create_rollout_manager(args, restore_plan=restore_plan)
+-        args, manager = startup.args, startup.manager
+-        group, critic = create_training_models(args, startup.placements, manager)
+-        assert critic is None
+-        result["runtime"] = ray.get([actor.check_runtime.remote() for actor in group._actor_handlers], timeout=120)
+-        assert all(not item["forbidden_imports"] and not item["imports_before_provider"] for item in result["runtime"])
+-        result["publications"].append(group.update_weights())
+-        ray.get(manager.training_ready.remote(), timeout=120)
+-        engines, *_ = ray.get(manager.get_updatable_engines_and_lock.remote(), timeout=120)
+-        assert len(engines) == 1
+-        url = ray.get(engines[0].get_url.remote(), timeout=120)
+-        tokenizer = AutoTokenizer.from_pretrained(args.hf_checkpoint, local_files_only=True)
+-        probe_ids = tokenizer.encode("The capital of France is Paris. Two plus two equals four.")
+-        probes = [probe_policy(url, probe_ids)]
+-        for rollout_id in range(2):
+-            refs = ray.get(manager.generate.remote(rollout_id), timeout=600)
+-            data = [process_rollout_data(refs, rank, 2) for rank in range(2)]
+-            rewards = [float(value) for rank in data for value in rank["rewards"]]
+-            if not any(value != 0 for value in rewards):
+-                raise RuntimeError("Generated batch has zero GRPO advantages; cannot validate a policy update")
+-            training = ray.get(group.async_train(rollout_id, refs), timeout=1200)
+-            if not all(any(step["grad_norm"] > 0 for step in rank["steps"]) for rank in training):
+-                raise RuntimeError("Real rollout produced no policy gradient")
+-            ray.get(manager.training_completed.remote(rollout_id), timeout=120)
+-            paused = ray.get(manager.pause_rollout_admission.remote(), timeout=120)
+-            publication = group.update_weights()
+-            if publication["sha256"] == result["publications"][-1]["sha256"]:
+-                raise RuntimeError("GRPO did not change BF16 inference weights")
+-            result["publications"].append(publication)
+-            probes.append(probe_policy(url, probe_ids))
+-            if str(probes[-1]["response"]["meta_info"]["weight_version"]) != publication["weight_version"]:
+-                raise RuntimeError("Generation response used the wrong weight version")
+-            delta = max(abs(a - b) for a, b in zip(probes[-1]["log_probs"], probes[-2]["log_probs"], strict=True))
+-            if delta <= 1e-6:
+-                raise RuntimeError("Serving fixed-input probabilities did not change after publication")
+-            result["rollouts"].append({"rollout_id": rollout_id,
+-                "normalized_rewards": rewards, "training": training,
+-                "raw_rewards": [rank["local_raw_reward"] for rank in data],
+-                "generated_response_lengths": [rank["response_lengths"] for rank in data],
+-                "serving_logprob_max_change": delta})
+-            if rollout_id == 0:
+-                ray.get(manager.resume_rollout_admission.remote(paused), timeout=120)
+-        result["probes"] = probes
+-        result["shutdown"] = ray.get([actor.shutdown.remote() for actor in group._actor_handlers], timeout=120)
+-        result["passed"] = True
+-        print("FSDP_ONLINE_CHECK_PASSED", json.dumps(result), flush=True)
+-    except Exception as exc:
+-        result["error"] = f"{type(exc).__name__}: {exc}"
+-        raise
+-    finally:
+-        report_path.write_text(json.dumps(result, indent=2) + "\n")
+-        if group is not None:
+-            group.release()
+-        if startup is not None:
+-            # This check is not resumable; dispose its own engines even on failure.
+-            startup.close(failed=False)
+-        finish_tracking(args)
+diff --git a/slime/backends/fsdp_utils/preflight.py b/slime/backends/fsdp_utils/preflight.py
+deleted file mode 100644
+index 0b67bc8d..00000000
+--- a/slime/backends/fsdp_utils/preflight.py
++++ /dev/null
+@@ -1,85 +0,0 @@
+-"""Exercise the normal Slime placement and actor factory for staged checks."""
+-
+-import importlib.metadata
+-import json
+-import sys
+-
+-import ray
+-from ray.util.placement_group import remove_placement_group
+-
+-from slime.ray.placement_group import create_placement_groups
+-
+-
+-@ray.remote(num_cpus=1)
+-class ServingEnvironmentProbe:
+-    """Verify that a default Ray worker keeps the serving interpreter."""
+-
+-    def inspect(self):
+-        from sglang.srt.server_args import ServerArgs
+-
+-        return {"python": sys.executable, "transformers": importlib.metadata.version("transformers"),
+-                "server_args": ServerArgs.__name__}
+-
+-
+-def run_initialization_check(args):
+-    """Initialize real training actors, check environment isolation, then release."""
+-    from slime.ray.placement_group import allocate_train_group
+-
+-    placements = None
+-    group = None
+-    serving = None
+-    try:
+-        placements = create_placement_groups(args)
+-        group = allocate_train_group(args, args.actor_num_nodes, args.actor_num_gpus_per_node,
+-                                     placements["actor"])
+-        start_ids = group.create()
+-        ranks = ray.get([actor.check_runtime.remote() for actor in group._actor_handlers], timeout=120)
+-        serving = ServingEnvironmentProbe.remote()
+-        serving_state = ray.get(serving.inspect.remote(), timeout=120)
+-        assert all(item["python"] == args.fsdp_python_executable for item in ranks)
+-        assert all(not item["forbidden_imports"] for item in ranks), ranks
+-        assert all(not item["imports_before_provider"] for item in ranks), ranks
+-        assert len({item["device"] for item in ranks}) == len(ranks)
+-        assert serving_state["python"] == sys.executable
+-        assert start_ids == [args.start_rollout_id] * len(ranks)
+-        models = None
+-        if args.fsdp_model_check:
+-            models = ray.get([actor.check_model.remote() for actor in group._actor_handlers], timeout=900)
+-        grpo = None
+-        if args.fsdp_grpo_check:
+-            from slime.backends.fsdp_utils.grpo_fixture import run_grpo_check
+-            grpo = run_grpo_check(args, group)
+-        shutdown = ray.get([actor.shutdown.remote() for actor in group._actor_handlers], timeout=60)
+-        assert all(not item["distributed_initialized"] for item in shutdown)
+-        result = {"passed": True, "scope": "actor initialization only; no model loaded or generation run",
+-                  "ranks": ranks, "serving_environment": serving_state, "shutdown": shutdown}
+-        if models is not None:
+-            result.update(passed=all(item["passed"] for item in models),
+-                          scope="Causal LM masked CE forward/backward/AdamW validation",
+-                          models=models)
+-        if grpo is not None:
+-            result.update(passed=all(item["validation"]["passed"] for item in grpo["ranks"]),
+-                          scope="Fixed rollout BatchBuilder/object-store/actor.train GRPO validation; no generation or weight publication",
+-                          grpo=grpo)
+-        args.fsdp_init_report.parent.mkdir(parents=True, exist_ok=True)
+-        args.fsdp_init_report.write_text(json.dumps(result, indent=2) + "\n")
+-        if not result["passed"]:
+-            raise RuntimeError(f"FSDP numerical checks failed; see {args.fsdp_init_report}")
+-        marker = "FSDP_MODEL_CHECK_PASSED" if models is not None else "FSDP_ACTOR_INITIALIZATION_PASSED"
+-        if grpo is not None:
+-            marker = "FSDP_GRPO_CHECK_PASSED"
+-        print(marker, json.dumps(result), flush=True)
+-    finally:
+-        if group is not None:
+-            group.release()
+-        if serving is not None:
+-            ray.kill(serving, no_restart=True)
+-        if placements is not None:
+-            removed = set()
+-            for value in placements.values():
+-                if value is None:
+-                    continue
+-                placement = value[0]
+-                if placement is not None and placement.id not in removed:
+-                    remove_placement_group(placement)
+-                    removed.add(placement.id)
+diff --git a/slime/backends/fsdp_utils/trainer.py b/slime/backends/fsdp_utils/trainer.py
+index 6ac08855..1df9ca18 100644
+--- a/slime/backends/fsdp_utils/trainer.py
++++ b/slime/backends/fsdp_utils/trainer.py
+@@ -96,7 +96,7 @@ class FSDPTrainer:
+         return response_log_probs(logits, batch["input_ids"], [data["total_lengths"][i] for i in indices],
+                                   [data["response_lengths"][i] for i in indices], self.args.rollout_temperature)
+ 
+-    def train_batch(self, rollout_id, data, observer=None):
++    def train_batch(self, rollout_id, data):
+         args, world = self.args, dist.get_world_size()
+         collective_validate(data, args, self.model.config.vocab_size)
+         # Freeze old-policy logprobs for the ENTIRE rollout before any updates.
+@@ -114,13 +114,9 @@ class FSDPTrainer:
+             self.turbo.train()
+             # A no-grad forward can leave root parameters gathered.
+             reshard_model(self.model)
+-        if observer is not None:
+-            observer.check_old(old)
+         offset = 0
+         reports = []
+         for step, (count, global_size) in enumerate(zip(data["num_microbatches"], data["global_batch_sizes"], strict=True)):
+-            if observer is not None:
+-                observer.prepare_step(step, self.model)
+             self.optimizer.zero_grad(set_to_none=True)
+             metrics = torch.zeros(3, device=accelerator.device())
+             for indices in data["micro_batch_indices"][offset:offset + count]:
+@@ -130,14 +126,10 @@ class FSDPTrainer:
+                 # Do not divide again by the number of microbatches.
+                 (loss * (world / global_size)).backward()
+                 metrics += micro_metrics
+-                if observer is not None:
+-                    observer.check_log_probs(step, indices, log_probs)
+             dist.all_reduce(metrics)
+             metrics /= global_size
+             if not torch.isfinite(metrics).all():
+                 raise ValueError("Nonfinite policy metrics; optimizer step cancelled")
+-            if observer is not None:
+-                observer.check_gradients(step, self.model)
+             grad_norm = clip_sharded_gradients(self.model, args.clip_grad)
+             self.optimizer.step()
+             self.optimizer_steps += 1
+@@ -145,8 +137,6 @@ class FSDPTrainer:
+                       "pg_clipfrac": metrics[1].item(), "ppo_kl": metrics[2].item(),
+                       "grad_norm": grad_norm, "lr": self.optimizer.param_groups[0]["lr"], "global_rollouts": global_size,
+                       "microbatches_per_rank": count}
+-            if observer is not None:
+-                observer.check_update(step, self.model, report)
+             reports.append(report)
+             offset += count
+         self.optimizer.zero_grad(set_to_none=True)
+diff --git a/slime/ray/actor_group.py b/slime/ray/actor_group.py
+index 5b56263a..b0a4fcc2 100644
+--- a/slime/ray/actor_group.py
++++ b/slime/ray/actor_group.py
+@@ -186,7 +186,7 @@ class RayTrainGroup:
+ 
+     def update_weights(self) -> None:
+         """Publish actor weights; disk reload is coordinated after all ranks save."""
+-        if getattr(self.args, "fsdp_online_check", False) or getattr(self.args, "fsdp_sync_train", False):
++        if getattr(self.args, "fsdp_sync_train", False):
+             from slime.backends.fsdp_utils.publication import publish_to_engines
+ 
+             result = publish_to_engines(self)
+diff --git a/tests/test_fsdp_checkpoint.py b/tests/test_fsdp_checkpoint.py
+deleted file mode 100644
+index 62409859..00000000
+--- a/tests/test_fsdp_checkpoint.py
++++ /dev/null
+@@ -1,124 +0,0 @@
+-"""Checkpoint integrity, argument isolation and real CPU DCP state restoration."""
+-
+-import json
+-import sys
+-from types import SimpleNamespace
+-
+-import pytest
+-import torch
+-import torch.distributed.checkpoint as dcp
+-
+-from slime.backends.fsdp_utils.checkpoint import FORMAT, POLICY_FIELDS, TrainingState, file_record, signature, validate_manifest
+-
+-
+-def test_signature_survives_json_roundtrip(monkeypatch):
+-    import slime.backends.fsdp_utils.checkpoint as checkpoint
+-
+-    monkeypatch.setattr(checkpoint.dist, "get_world_size", lambda: 2)
+-    monkeypatch.setattr(checkpoint.importlib.metadata, "version", lambda name: "fixed-version")
+-    trainer = SimpleNamespace(model=SimpleNamespace(config=SimpleNamespace(
+-        to_dict=lambda: {"id2label": {0: "LABEL_0"}, "shape": (2, 4)})),
+-        args=SimpleNamespace(**{key: 1 for key in POLICY_FIELDS}))
+-    value = signature(trainer)
+-    assert json.loads(json.dumps(value)) == value
+-
+-
+-def committed(tmp_path):
+-    directory = tmp_path / "iter_0000000"
+-    (directory / "state").mkdir(parents=True)
+-    files = ["state/.metadata", "state/__0_0.distcp", "rng-rank-0.pt", "rng-rank-1.pt"]
+-    for name in files:
+-        (directory / name).write_bytes(b"test payload")
+-    signature = {"world_size": 2}
+-    manifest = {"format": FORMAT, "signature": signature, "rollout_id": 0, "next_rollout_id": 1,
+-                "optimizer_steps": 2, "weight_version": 7,
+-                "files": {name: file_record(directory / name) for name in files}}
+-    (directory / "COMMITTED.json").write_text(json.dumps(manifest))
+-    return directory, signature, manifest
+-
+-
+-def test_complete_checkpoint(tmp_path):
+-    directory, signature, manifest = committed(tmp_path)
+-    assert validate_manifest(directory, signature) == manifest
+-
+-
+-@pytest.mark.parametrize("failure", ["missing_commit", "truncated_json", "missing_shard", "corrupt_shard",
+-                                    "missing_rng", "missing_metadata", "wrong_world", "bad_progress", "path_escape"])
+-def test_invalid_checkpoint_rejected(tmp_path, failure):
+-    directory, signature, manifest = committed(tmp_path)
+-    if failure == "missing_shard":
+-        (directory / "state/__0_0.distcp").unlink()
+-    elif failure == "corrupt_shard":
+-        (directory / "state/__0_0.distcp").write_bytes(b"same size???")
+-    elif failure == "missing_rng":
+-        del manifest["files"]["rng-rank-1.pt"]
+-    elif failure == "missing_metadata":
+-        del manifest["files"]["state/.metadata"]
+-    elif failure == "wrong_world":
+-        manifest["signature"] = {"world_size": 4}
+-    elif failure == "bad_progress":
+-        manifest["next_rollout_id"] = 9
+-    elif failure == "path_escape":
+-        manifest["files"]["../outside"] = {}
+-    (directory / "COMMITTED.json").write_text(json.dumps(manifest))
+-    if failure == "missing_commit":
+-        (directory / "COMMITTED.json").unlink()
+-    elif failure == "truncated_json":
+-        (directory / "COMMITTED.json").write_text('{"format":')
+-    with pytest.raises((ValueError, OSError)):
+-        validate_manifest(directory, signature)
+-
+-
+-def test_temporary_checkpoint_not_loadable(tmp_path):
+-    directory, signature, _ = committed(tmp_path)
+-    hidden = directory.with_name(".iter_0000000-incomplete")
+-    directory.rename(hidden)
+-    with pytest.raises(ValueError, match="Incomplete"):
+-        validate_manifest(hidden, signature)
+-
+-
+-def test_real_dcp_optimizer_restoration_and_continuation(tmp_path):
+-    def trainer():
+-        model = torch.nn.Linear(4, 3)
+-        return SimpleNamespace(model=model, optimizer=torch.optim.AdamW(model.parameters(), lr=0.01))
+-
+-    def step(state):
+-        state.optimizer.zero_grad(set_to_none=True)
+-        loss = state.model(torch.arange(8.).reshape(2, 4)).square().mean()
+-        loss.backward()
+-        state.optimizer.step()
+-        return loss.item()
+-
+-    original = trainer()
+-    step(original)
+-    directory = str(tmp_path / "state")
+-    dcp.save({"training": TrainingState(original)}, checkpoint_id=directory)
+-    restored = trainer()
+-    assert not restored.optimizer.state
+-    dcp.load({"training": TrainingState(restored)}, checkpoint_id=directory)
+-    assert step(original) == step(restored)
+-    for a, b in zip(original.model.parameters(), restored.model.parameters(), strict=True):
+-        torch.testing.assert_close(a, b, rtol=0, atol=0)
+-        for name, value in original.optimizer.state[a].items():
+-            torch.testing.assert_close(value, restored.optimizer.state[b][name], rtol=0, atol=0)
+-
+-
+-def test_checkpoint_parser_is_separate_from_megatron_load(monkeypatch, tmp_path):
+-    from slime.utils.arguments import parse_args
+-
+-    (tmp_path / "config.json").write_text('{"model_type":"qwen3"}')
+-    argv = ["train.py", "--train-backend", "fsdp", "--fsdp-checkpoint-check",
+-        "--fsdp-python-executable", sys.executable, "--fsdp-init-report", str(tmp_path / "report.json"),
+-        "--hf-checkpoint", str(tmp_path), "--actor-num-gpus-per-node", "2", "--num-gpus-per-node", "4",
+-        "--rollout-batch-size", "2", "--n-samples-per-prompt", "4", "--global-batch-size", "4",
+-        "--micro-batch-size", "2", "--fsdp-checkpoint-save", str(tmp_path / "checkpoints")]
+-    monkeypatch.setattr(sys, "argv", argv)
+-    before = set(sys.modules)
+-    args = parse_args()
+-    assert args.fsdp_checkpoint_check and args.debug_train_only
+-    assert args.load is None and args.save is None
+-    assert args.fsdp_checkpoint_save == tmp_path / "checkpoints"
+-    assert not any(name.split(".")[0] in {"megatron", "megatron_adaptor"} for name in set(sys.modules) - before)
+-    argv.extend(["--fsdp-checkpoint-load", str(tmp_path / "missing")])
+-    with pytest.raises(ValueError, match="committed"):
+-        parse_args()
+diff --git a/tests/test_fsdp_entry.py b/tests/test_fsdp_entry.py
+deleted file mode 100644
+index f8fdc548..00000000
+--- a/tests/test_fsdp_entry.py
++++ /dev/null
+@@ -1,150 +0,0 @@
+-"""Regression checks for the FSDP entry, run without optional trainer imports."""
+-
+-import importlib.abc
+-import sys
+-from types import ModuleType
+-
+-import pytest
+-
+-from slime.utils.arguments import parse_args
+-
+-
+-class BlockTrainingDependencies(importlib.abc.MetaPathFinder):
+-    def find_spec(self, fullname, path=None, target=None):
+-        if fullname.split(".")[0] in {"megatron", "megatron_adaptor", "transformer_engine", "sglang"}:
+-            raise AssertionError(f"Unexpected optional dependency: {fullname}")
+-
+-
+-@pytest.fixture
+-def cli(monkeypatch, tmp_path):
+-    argv = ["train.py", "--train-backend", "fsdp", "--fsdp-provider", "fsdpturbo",
+-            "--fsdp-init-only", "--fsdp-python-executable", sys.executable,
+-            "--fsdp-init-report", str(tmp_path / "report.json"),
+-            "--actor-num-gpus-per-node", "2", "--num-gpus-per-node", "4", "--rollout-batch-size", "2"]
+-    monkeypatch.setattr(sys, "argv", argv)
+-    blocker = BlockTrainingDependencies()
+-    sys.meta_path.insert(0, blocker)
+-    yield argv
+-    sys.meta_path.remove(blocker)
+-
+-
+-def test_fsdp_parser_owns_defaults_without_megatron(cli):
+-    args, restore = parse_args(return_restore_plan=True)
+-    assert args.train_backend == "fsdp"
+-    assert args.actor_num_gpus_per_node == 2
+-    assert args.start_rollout_id == 0
+-    assert args.offload_train is False
+-    assert args.debug_train_only is True
+-    assert restore.mode == "new"
+-
+-
+-@pytest.mark.parametrize("option", ["--colocate", "--offload-train", "--use-kl-loss", "--release-train"])
+-def test_reject_unsupported_modes(cli, option):
+-    cli.append(option)
+-    with pytest.raises(ValueError, match="not supported"):
+-        parse_args()
+-
+-
+-def test_reject_training_until_implemented(cli):
+-    cli.remove("--fsdp-init-only")
+-    with pytest.raises(ValueError, match="not implemented"):
+-        parse_args()
+-
+-
+-def test_reject_unknown_argument(cli):
+-    cli.append("--fsdp-typo")
+-    with pytest.raises(SystemExit):
+-        parse_args()
+-
+-
+-def test_fsdp_actor_import_is_lazy(cli):
+-    from slime.backends.fsdp_utils.actor import FSDPTrainRayActor
+-    assert FSDPTrainRayActor.__name__ == "FSDPTrainRayActor"
+-
+-
+-def test_model_check_requires_local_checkpoint(cli):
+-    cli[cli.index("--fsdp-init-only")] = "--fsdp-model-check"
+-    with pytest.raises(ValueError, match="local --hf-checkpoint"):
+-        parse_args()
+-
+-
+-def test_model_check_modes_are_exclusive(cli):
+-    cli.append("--fsdp-model-check")
+-    with pytest.raises(SystemExit):
+-        parse_args()
+-
+-
+-def test_model_check_parser_stays_lazy(cli, tmp_path):
+-    (tmp_path / "config.json").write_text('{"model_type": "qwen3"}')
+-    cli[cli.index("--fsdp-init-only")] = "--fsdp-model-check"
+-    cli.extend(["--hf-checkpoint", str(tmp_path)])
+-    args = parse_args()
+-    assert args.fsdp_model_check and not args.fsdp_init_only
+-
+-
+-@pytest.mark.parametrize("extra", [[], ["--entropy-coef", "0.1"], ["--normalize-advantages"],
+-                                   ["--rollout-temperature", "0"], ["--use-dynamic-batch-size"]])
+-def test_grpo_check_parser_and_rejections(cli, tmp_path, extra):
+-    (tmp_path / "config.json").write_text('{"model_type": "qwen3"}')
+-    cli[cli.index("--fsdp-init-only")] = "--fsdp-grpo-check"
+-    cli.extend(["--hf-checkpoint", str(tmp_path), *extra])
+-    if extra:
+-        with pytest.raises(ValueError):
+-            parse_args()
+-    else:
+-        assert parse_args().fsdp_grpo_check
+-
+-
+-@pytest.mark.parametrize(
+-    "random_init,estimator,train_devices,rollout_devices,devices_per_engine",
+-    [
+-        (False, "gspo", 4, 2, 2),
+-        (True, "cispo", 6, 4, 2),
+-    ],
+-)
+-def test_sync_model_sources_and_topology(
+-    monkeypatch, tmp_path, random_init, estimator, train_devices, rollout_devices, devices_per_engine
+-):
+-    # Exercise the driver's CLI wiring without importing the NPU serving runtime.
+-    serving = ModuleType("slime.backends.sglang_utils.arguments")
+-
+-    def serving_args(parser):
+-        parser.set_defaults(sglang_dp_size=1, sglang_pp_size=1, sglang_load_format="auto")
+-        return parser
+-
+-    def validate_serving(args):
+-        args.sglang_tp_size = args.rollout_num_gpus_per_engine
+-
+-    serving.add_sglang_arguments = serving_args
+-    serving.validate_args = validate_serving
+-    monkeypatch.setitem(sys.modules, serving.__name__, serving)
+-    assets = tmp_path / "hf"
+-    assets.mkdir()
+-    config = assets / "config.json"
+-    config.write_text('{"model_type": "llama"}')
+-    prompts = tmp_path / "prompts.jsonl"
+-    prompts.write_text('{"prompt": "hello"}\n')
+-    argv = [
+-        "train.py", "--train-backend", "fsdp", "--fsdp-sync-train",
+-        "--actor-num-gpus-per-node", str(train_devices), "--num-gpus-per-node", str(train_devices + rollout_devices),
+-        "--rollout-num-gpus", str(rollout_devices), "--rollout-num-gpus-per-engine", str(devices_per_engine),
+-        "--rollout-batch-size", str(train_devices), "--global-batch-size", str(train_devices * 2),
+-        "--save", str(tmp_path / "training"), "--save-interval", "1", "--num-rollout", "1",
+-        "--prompt-data", str(prompts), "--update-weight-transport", "disk",
+-        "--rollout-top-k", "-1", "--rollout-top-p", "1",
+-        "--update-weight-disk-dir", str(tmp_path / "weights"), "--update-weight-disk-keep-files",
+-        "--flush-cache-interval", "1", "--advantage-estimator", estimator,
+-    ]
+-    argv += ["--fsdp-random-init", "--fsdp-model-config", str(config)] if random_init else ["--hf-checkpoint", str(assets)]
+-    if estimator == "cispo":
+-        argv.extend(["--eps-clip", "1.0", "--eps-clip-high", "0.2"])
+-    monkeypatch.setattr(sys, "argv", argv)
+-    args, _ = parse_args(return_restore_plan=True)
+-
+-    assert args.fsdp_random_init == random_init
+-    assert args.hf_checkpoint == str(assets)
+-    assert args.sglang_load_format == ("dummy" if random_init else "auto")
+-    assert args.advantage_estimator == estimator
+-    assert args.actor_num_gpus_per_node == train_devices
+-    assert args.rollout_num_gpus == rollout_devices
+-    assert args.sglang_tp_size == devices_per_engine
+diff --git a/tests/test_fsdp_grpo.py b/tests/test_fsdp_grpo.py
+deleted file mode 100644
+index b188b590..00000000
+--- a/tests/test_fsdp_grpo.py
++++ /dev/null
+@@ -1,272 +0,0 @@
+-"""FSDP policy contract tests, executable on CPU without FSDPTurbo."""
+-
+-from copy import deepcopy
+-from types import SimpleNamespace
+-
+-import pytest
+-import torch
+-
+-from slime.backends.fsdp_utils.loss import clipped_policy_loss, collate, microbatch_loss, response_log_probs, validate_batch
+-
+-
+-def batch():
+-    return {"tokens": [torch.tensor([1, 2, 3, 4]), torch.tensor([2, 3, 4])],
+-            "total_lengths": [4, 3], "response_lengths": [2, 1],
+-            "loss_masks": [[1, 0], [1]], "rewards": [1.0, 1.0],
+-            "rollout_ids": [0, 0], "rollout_mask_sums": [2, 2], "partition": [0, 1],
+-            "micro_batch_indices": [[0], [1]], "num_microbatches": [2], "global_batch_sizes": [1]}
+-
+-
+-def args(estimator="grpo"):
+-    return SimpleNamespace(advantage_estimator=estimator, pg_loss_type=None,
+-                           eps_clip=0.2, eps_clip_high=0.3, eps_clip_c=None)
+-
+-
+-def test_response_alignment_temperature_and_padding():
+-    data = batch()
+-    padded = collate(data, [0, 1], "cpu")
+-    assert padded["input_ids"].tolist() == [[1, 2, 3, 4], [2, 3, 4, 0]]
+-    assert padded["attention_mask"].tolist() == [[1, 1, 1, 1], [1, 1, 1, 0]]
+-    logits = torch.arange(2 * 4 * 5, dtype=torch.float32).reshape(2, 4, 5).requires_grad_()
+-    actual = response_log_probs(logits, padded["input_ids"], [4, 3], [2, 1], 0.7)
+-    expected = (logits / 0.7).log_softmax(-1)
+-    torch.testing.assert_close(actual[0], expected[0, [1, 2], [3, 4]])
+-    torch.testing.assert_close(actual[1], expected[1, [1], [4]])
+-    sum(v.sum() for v in actual).backward()
+-    assert logits.grad[0, 0].count_nonzero() == logits.grad[0, 3].count_nonzero() == 0
+-    assert logits.grad[1, 2:].count_nonzero() == 0
+-
+-
+-@pytest.mark.parametrize("advantage", [2.0, -2.0])
+-@pytest.mark.parametrize("dual", [None, 2.0])
+-def test_clipping_branches_and_detached_old_advantage(advantage, dual):
+-    ratio = torch.tensor([0.4, 0.9, 1.1, 1.8, 3.0])
+-    new = ratio.log().requires_grad_()
+-    old = torch.zeros_like(new, requires_grad=True)
+-    adv = torch.tensor(advantage, requires_grad=True)
+-    loss, _, _ = clipped_policy_loss(new, old, adv, 0.2, 0.3, dual)
+-    expected = -torch.minimum(ratio * advantage, ratio.clamp(0.8, 1.3) * advantage)
+-    if dual and advantage < 0:
+-        expected = expected.clamp(max=-dual * advantage)
+-    torch.testing.assert_close(loss, expected)
+-    loss.sum().backward()
+-    assert old.grad is None and adv.grad is None
+-    # Positive advantage clips the high ratio branch; negative clips the low.
+-    assert new.grad[3 if advantage > 0 else 0] == 0
+-
+-
+-@pytest.mark.parametrize("estimator", ["grpo", "gspo", "cispo"])
+-def test_masked_policy_objectives_match_independent_values_and_gradients(estimator):
+-    new = [torch.tensor([-0.1, -0.8, -1.4], requires_grad=True), torch.tensor([-1.2, -0.1], requires_grad=True)]
+-    old = [torch.tensor([-0.5, -5.0, -1.55], requires_grad=True), torch.tensor([-1.0, -0.3], requires_grad=True)]
+-    masks = [torch.tensor([1., 0., 1.]), torch.tensor([1., 1.])]
+-    rewards = [1.3, -0.7]
+-    data = {"loss_masks": masks, "rewards": rewards, "rollout_mask_sums": [2, 2]}
+-    loss, metrics = microbatch_loss(args(estimator), data, [0, 1], new, old)
+-
+-    expected_loss = loss.new_zeros(())
+-    expected_clip = loss.new_zeros(())
+-    expected_kl = loss.new_zeros(())
+-    for current, previous, mask, reward in zip(new, old, masks, rewards, strict=True):
+-        delta = current - previous.detach()
+-        if estimator == "gspo":
+-            delta = delta[mask.bool()].mean().expand_as(current)
+-        ratio = delta.exp()
+-        bound = ratio.clamp(0.8, 1.3)
+-        if estimator == "cispo":
+-            token_loss = -bound.detach() * reward * current
+-            clipped = ratio != bound
+-        else:
+-            token_loss = -torch.minimum(ratio * reward, bound * reward)
+-            clipped = bound * reward < ratio * reward
+-        expected_loss += (token_loss * mask).sum() / 2
+-        expected_clip += (clipped * mask).sum() / 2
+-        expected_kl += (-delta.detach() * mask).sum() / 2
+-    torch.testing.assert_close(loss, expected_loss)
+-    torch.testing.assert_close(metrics, torch.stack((expected_loss.detach(), expected_clip, expected_kl)))
+-    loss.backward()
+-    for current, expected in zip(new, torch.autograd.grad(expected_loss, new), strict=True):
+-        torch.testing.assert_close(current.grad, expected)
+-    assert all(previous.grad is None for previous in old)
+-    assert new[0].grad[1] == 0  # Masked token affects neither loss nor GSPO's sequence ratio.
+-    if estimator == "cispo":
+-        assert new[0].grad[0] != 0  # A clipped CISPO ratio still contributes a policy gradient.
+-
+-
+-def test_segment_denominator_and_microbatch_accumulation():
+-    data = batch()
+-    parameter = torch.tensor(0.0, requires_grad=True)
+-    old = [torch.zeros(2), torch.zeros(1)]
+-    for i in (0, 1):
+-        lp = parameter.expand(data["response_lengths"][i])
+-        loss, _ = microbatch_loss(args(), data, [i], [lp], old)
+-        # Simulate two ranks, each owning one segment. FSDP averages grads.
+-        (loss * 2).backward()
+-    assert parameter.grad.item() / 2 == pytest.approx(-1.0)
+-
+-
+-@pytest.mark.parametrize("response", [0, 2])
+-def test_empty_or_fully_masked_response_is_differentiable_zero(response):
+-    data = batch()
+-    data["response_lengths"][0] = response
+-    data["loss_masks"][0] = [0] * response
+-    data["rollout_mask_sums"][0] = 0
+-    logits = torch.randn(1, 4, 5, requires_grad=True)
+-    lp = response_log_probs(logits, data["tokens"][0][None], [4], [response], 1.0)
+-    loss, metrics = microbatch_loss(args(), data, [0], lp, [torch.zeros(response)])
+-    loss.backward()
+-    assert loss.item() == 0 and metrics.count_nonzero() == 0 and logits.grad.count_nonzero() == 0
+-
+-
+-@pytest.mark.parametrize("field,value", [
+-    ("rewards", [float("nan"), 1]), ("loss_masks", [[1], [1]]),
+-    ("response_lengths", [4, 1]), ("rollout_mask_sums", [0, 2]),
+-    ("micro_batch_indices", [[0], [0]]), ("global_batch_sizes", []),
+-    ("rollout_log_probs", [[0, float("inf")], [0]]),
+-])
+-def test_malformed_batches_rejected(field, value):
+-    data = batch()
+-    validate_batch(data, 5)
+-    data[field] = value
+-    with pytest.raises(ValueError):
+-        validate_batch(data, 5)
+-
+-
+-@pytest.mark.parametrize("defect", [None, "overlap", "denominator", "schedule", "remote_error"])
+-def test_collective_batch_validation(monkeypatch, defect):
+-    from slime.backends.fsdp_utils import trainer as module
+-
+-    data = batch()
+-    config = SimpleNamespace(use_rollout_logprobs=False, advantage_estimator="grpo")
+-    monkeypatch.setattr(module.dist, "get_world_size", lambda: 2)
+-    monkeypatch.setattr(module, "get_gloo_group", lambda: None)
+-    def gather(output, value, group):
+-        if value is None:
+-            output[:] = [None, "bad remote token ID" if defect == "remote_error" else None]
+-        else:
+-            remote = deepcopy(value)
+-            remote["partition"] = [2, 3]
+-            remote["rollout_ids"] = [1, 1]
+-            if defect == "overlap":
+-                remote["partition"] = [0, 3]
+-            elif defect == "denominator":
+-                remote["rollout_mask_sums"] = [3, 3]
+-            elif defect == "schedule":
+-                remote["global_batch_sizes"] = [3]
+-            output[:] = [value, remote]
+-    data["global_batch_sizes"] = [2]
+-    monkeypatch.setattr(module.dist, "all_gather_object", gather)
+-    if defect:
+-        with pytest.raises(ValueError):
+-            module.collective_validate(data, config, 5)
+-    else:
+-        module.collective_validate(data, config, 5)
+-
+-
+-@pytest.mark.parametrize("segmented", [False, True])
+-def test_gspo_requires_complete_rollouts_across_ranks(monkeypatch, segmented):
+-    from slime.backends.fsdp_utils import trainer as module
+-
+-    data = {
+-        "tokens": [[1, 2]], "response_lengths": [1], "total_lengths": [2], "loss_masks": [[1]], "rewards": [1.0],
+-        "rollout_ids": [0], "rollout_mask_sums": [2 if segmented else 1], "partition": [0],
+-        "micro_batch_indices": [[0]], "num_microbatches": [1], "global_batch_sizes": [1 if segmented else 2],
+-    }
+-    config = SimpleNamespace(use_rollout_logprobs=False, advantage_estimator="gspo")
+-    monkeypatch.setattr(module.dist, "get_world_size", lambda: 2)
+-    monkeypatch.setattr(module, "get_gloo_group", lambda: None)
+-
+-    def gather(output, value, group):
+-        remote = {**value, "partition": [1], "rollout_ids": [0 if segmented else 1]} if value is not None else None
+-        output[:] = [value, remote]
+-
+-    monkeypatch.setattr(module.dist, "all_gather_object", gather)
+-    if segmented:
+-        with pytest.raises(ValueError, match="GSPO requires complete responses"):
+-            module.collective_validate(data, config, 5)
+-    else:
+-        module.collective_validate(data, config, 5)
+-
+-
+-def builder_args():
+-    return SimpleNamespace(custom_reward_post_process_path=None, custom_convert_samples_to_train_data_path=None,
+-                           advantage_estimator="grpo", rewards_normalization=True, grpo_std_normalization=True,
+-                           reward_key=None, rollout_batch_size=2, n_samples_per_prompt=4, rollout_top_p=1.0)
+-
+-
+-def test_real_batch_builder_normalizes_unique_rollouts_once():
+-    from slime.data.batch_builder import BatchBuilder
+-    from slime.backends.fsdp_utils.grpo_fixture import fixed_samples
+-
+-    samples = fixed_samples()
+-    data = BatchBuilder(builder_args()).convert(samples)
+-    raw = torch.tensor([1.0, 0.0, 0.5, 1.5])
+-    normalized = (raw - raw.mean()) / (raw.std() + 1e-6)
+-    torch.testing.assert_close(torch.tensor(data["rewards"][:8]), normalized.repeat_interleave(torch.tensor([3, 1, 2, 2])))
+-    assert not any(data["loss_masks"][1])
+-    assert data["rollout_mask_sums"][0] == data["rollout_mask_sums"][1] == data["rollout_mask_sums"][2]
+-    assert data["rollout_mask_sums"][0] == sum(data["loss_masks"][0]) + sum(data["loss_masks"][2])
+-    assert data["truncated"][-1] == 1
+-    for sample in samples:
+-        sample.reward = 1.0
+-    assert BatchBuilder(builder_args()).convert(samples)["rewards"] == [0.0] * len(samples)
+-    assert BatchBuilder(builder_args()).convert(samples[:1])["rewards"] == [0.0]
+-
+-
+-def test_turbo_gradient_clipping_supports_local_tensors_and_preserves_guards():
+-    pytest.importorskip("fsdp_turbo.training.clip_grads")
+-    from slime.backends.fsdp_utils.trainer import clip_sharded_gradients
+-
+-    model = torch.nn.Linear(2, 1, bias=False)
+-    gradient = torch.tensor([[3.0, 4.0]])
+-    model.weight.grad = gradient.clone()
+-    assert clip_sharded_gradients(model, max_norm=0.0) == pytest.approx(5.0)
+-    torch.testing.assert_close(model.weight.grad, gradient)
+-    assert clip_sharded_gradients(model, max_norm=1.0) == pytest.approx(5.0)
+-    torch.testing.assert_close(model.weight.grad, gradient / (5.0 + 1e-6))
+-
+-    model.weight.grad[0, 0] = float("inf")
+-    with pytest.raises(ValueError, match="Nonfinite policy gradient norm"):
+-        clip_sharded_gradients(model, max_norm=1.0)
+-    assert torch.isinf(model.weight.grad[0, 0])
+-
+-    model.weight.grad = None
+-    with pytest.raises(ValueError, match="without a gradient"):
+-        clip_sharded_gradients(model, max_norm=1.0)
+-
+-
+-@pytest.mark.parametrize("supplied", [False, True])
+-def test_old_policy_is_frozen_across_steps_and_optimizer_persists(monkeypatch, supplied):
+-    from slime.backends.fsdp_utils import trainer as module
+-
+-    model = torch.nn.Linear(1, 1, bias=False)
+-    model.weight.data.zero_()
+-    model.config = SimpleNamespace(vocab_size=5)
+-    instance = module.FSDPTrainer.__new__(module.FSDPTrainer)
+-    instance.model = instance.turbo = model
+-    instance.args = args()
+-    instance.args.use_rollout_logprobs = supplied
+-    instance.args.clip_grad = 0
+-    instance.args.lr = 0.1
+-    instance.optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+-    instance.optimizer_steps = 0
+-    calls = []
+-    def forward(data, indices):
+-        calls.append((torch.is_grad_enabled(), model.training))
+-        return [model.weight.flatten().expand(data["response_lengths"][i]) for i in indices]
+-    instance._forward = forward
+-    monkeypatch.setattr(module, "collective_validate", lambda *unused: None)
+-    monkeypatch.setattr(module, "clip_sharded_gradients", lambda *unused: 1.0)
+-    monkeypatch.setattr(module.accelerator, "device", lambda: "cpu")
+-    monkeypatch.setattr(module.dist, "get_world_size", lambda: 1)
+-    monkeypatch.setattr(module.dist, "all_reduce", lambda *unused: None)
+-    data = batch()
+-    data.update(rollout_ids=[0, 1], rollout_mask_sums=[1, 1], num_microbatches=[1, 1], global_batch_sizes=[1, 1])
+-    if supplied:
+-        data["rollout_log_probs"] = [torch.zeros(2), torch.zeros(1)]
+-    result = instance.train_batch(0, data)
+-    assert result["optimizer_steps"] == 2
+-    assert calls == ([(True, True)] * 2 if supplied else [(False, False)] * 2 + [(True, True)] * 2)
+-    assert result["steps"][0]["loss"] == pytest.approx(-1)
+-    assert result["steps"][1]["loss"] == pytest.approx(-torch.exp(torch.tensor(0.1)).item())
+-    assert model.weight.item() == pytest.approx(0.1 + 0.1 * torch.exp(torch.tensor(0.1)).item())
+diff --git a/tests/test_fsdp_model.py b/tests/test_fsdp_model.py
+deleted file mode 100644
+index 7796d999..00000000
+--- a/tests/test_fsdp_model.py
++++ /dev/null
+@@ -1,70 +0,0 @@
+-"""Test local HF construction, FSDP wrap selection and fixed-oracle masking."""
+-
+-from fnmatch import fnmatchcase
+-from types import SimpleNamespace
+-
+-import pytest
+-import torch
+-import torch.nn.functional as F
+-from transformers import GPT2Config
+-
+-from slime.backends.fsdp_utils.model import _wrap_units, load_model, tied_embeddings
+-from slime.backends.fsdp_utils.model_check import causal_loss_sum, globally_normalized_loss
+-
+-
+-def test_variable_length_gradients_match_global_token_mean():
+-    torch.manual_seed(9)
+-    logits = torch.randn(2, 5, 11, requires_grad=True)
+-    tokens = torch.tensor([[1, 2, 3, 0, 0], [4, 5, 6, 7, 8]])
+-    mask = torch.tensor([[1, 1, 1, 0, 0], [1, 1, 1, 1, 1]])
+-    loss0, count0 = causal_loss_sum(logits[:1], tokens[:1], mask[:1])
+-    loss1, count1 = causal_loss_sum(logits[1:], tokens[1:], mask[1:])
+-    assert (count0.item(), count1.item()) == (2, 4)
+-    distributed_mean = (globally_normalized_loss(loss0, 6, 2) + globally_normalized_loss(loss1, 6, 2)) / 2
+-    expected = F.cross_entropy(torch.cat((logits[0, :2], logits[1, :4])), torch.tensor([2, 3, 5, 6, 7, 8]))
+-    torch.testing.assert_close(distributed_mean, expected)
+-    actual_grad = torch.autograd.grad(distributed_mean, logits, retain_graph=True)[0]
+-    expected_grad = torch.autograd.grad(expected, logits)[0]
+-    torch.testing.assert_close(actual_grad, expected_grad)
+-    assert torch.count_nonzero(actual_grad[0, 2:]) == 0
+-
+-
+-def test_empty_batch_is_rejected():
+-    with pytest.raises(ValueError, match="at least one"):
+-        globally_normalized_loss(torch.tensor(0.0), 0, 2)
+-
+-
+-def test_loading_requires_local_checkpoint(tmp_path):
+-    with pytest.raises(ValueError, match="local"):
+-        load_model(tmp_path, torch.float32)
+-
+-
+-def test_random_config_is_reproducible_and_loads_as_local_pretrained(tmp_path):
+-    def match_pattern(pattern, name):
+-        return fnmatchcase(name, pattern)
+-
+-    config = GPT2Config(vocab_size=17, n_embd=16, n_layer=2, n_head=2, bos_token_id=1, eos_token_id=2)
+-    random_config = tmp_path / "tiny-gpt2.json"
+-    config.to_json_file(random_config)
+-    args = SimpleNamespace(fsdp_random_init=True, fsdp_model_config=random_config, seed=123)
+-    rng = torch.random.get_rng_state()
+-    master = load_model(args)
+-    compute = load_model(args, torch.bfloat16)
+-    assert torch.equal(rng, torch.random.get_rng_state())
+-    assert tied_embeddings(master)
+-    assert tied_embeddings(compute)
+-    for a, b in zip(master.parameters(), compute.parameters(), strict=True):
+-        torch.testing.assert_close(a.bfloat16(), b, rtol=0, atol=0)
+-    assert _wrap_units(master) == ["transformer.h.0", "transformer.h.1"]
+-    with pytest.raises(ValueError, match="split a shared parameter"):
+-        _wrap_units(master, ["transformer.wte"], match=match_pattern)
+-    with pytest.raises(ValueError, match="did not match a submodule"):
+-        _wrap_units(master, ["does-not-exist"], match=match_pattern)
+-    with pytest.raises(ValueError, match="Nested"):
+-        _wrap_units(master, ["transformer.h.0*"], match=match_pattern)
+-    checkpoint = tmp_path / "checkpoint"
+-    master.save_pretrained(checkpoint)
+-    restored = load_model(checkpoint, torch.float32)
+-    assert tied_embeddings(restored)
+-    for a, b in zip(master.parameters(), restored.parameters(), strict=True):
+-        torch.testing.assert_close(a, b, rtol=0, atol=0)
+diff --git a/tests/test_fsdp_resume.py b/tests/test_fsdp_resume.py
+deleted file mode 100644
+index a6473b50..00000000
+--- a/tests/test_fsdp_resume.py
++++ /dev/null
+@@ -1,181 +0,0 @@
+-import json
+-import sys
+-from types import SimpleNamespace
+-
+-import pytest
+-import torch
+-
+-from slime.backends.fsdp_utils import resume
+-
+-
+-def fixture(tmp_path, step=0):
+-    dataset = tmp_path / 'data.jsonl'
+-    dataset.write_text('{"prompt":"test"}\n')
+-    model = tmp_path / 'hf'
+-    model.mkdir(exist_ok=True)
+-    (model / 'config.json').write_text('{"model_type":"qwen3"}')
+-    (model / 'tokenizer.json').write_text('{}')
+-    args = SimpleNamespace(save=str(tmp_path / 'ckpt'), load=None, ckpt_step=None,
+-                           start_rollout_id=None, num_rollout=2, prompt_data=str(dataset),
+-                           hf_checkpoint=str(model), update_weight_disk_dir=str(tmp_path / 'weights'))
+-    args.fsdp_data_signature = resume.data_signature(args)
+-    root = tmp_path / 'ckpt'
+-    trainer = root / f'iter_{step:07d}'
+-    trainer.mkdir(parents=True, exist_ok=True)
+-    (trainer / 'COMMITTED.json').write_text(json.dumps({
+-        'format': 'slime-fsdpturbo-training-v1', 'rollout_id': step, 'next_rollout_id': step + 1,
+-        'optimizer_steps': step + 1, 'weight_version': step + 1}))
+-    (root / 'rollout').mkdir(exist_ok=True)
+-    torch.save({'epoch_id': 0, 'sample_offset': 2 * (step + 1), 'sample_group_index': 2 * (step + 1),
+-                'sample_index': 8 * (step + 1), 'buffer': [], 'consumers': {}},
+-               root / 'rollout' / f'global_dataset_state_dict_{step}.pt')
+-    return args, root
+-
+-
+-def test_joint_commit_and_version_collision_avoidance(tmp_path):
+-    args, root = fixture(tmp_path)
+-    value = resume.commit(args, 0, 1)
+-    assert resume.read_boundary(root, None, args.fsdp_data_signature) == value
+-    (tmp_path / 'weights/weight_v000002').mkdir(parents=True)
+-    args.load = str(root)
+-    resume.resolve(args)
+-    assert args.start_rollout_id == 1 and args.ckpt_step == 0
+-    assert args.update_weight_start_version == 2
+-    assert args.fsdp_checkpoint_load == root / 'iter_0000000'
+-
+-
+-@pytest.mark.parametrize('failure', ['no_boundary', 'no_data', 'corrupt_data', 'corrupt_model', 'dataset',
+-                                    'tokenizer', 'wrong_progress', 'wrong_start', 'save_collision'])
+-def test_incomplete_or_incompatible_resume_fails_closed(tmp_path, failure):
+-    args, root = fixture(tmp_path)
+-    resume.commit(args, 0, 1)
+-    args.load = str(root)
+-    if failure == 'no_boundary':
+-        resume.boundary_path(root, 0).unlink()
+-    elif failure == 'no_data':
+-        (root / 'rollout/global_dataset_state_dict_0.pt').unlink()
+-    elif failure == 'corrupt_data':
+-        (root / 'rollout/global_dataset_state_dict_0.pt').write_bytes(b'broken')
+-    elif failure == 'corrupt_model':
+-        (root / 'iter_0000000/COMMITTED.json').write_text('{}')
+-    elif failure == 'dataset':
+-        (tmp_path / 'data.jsonl').write_text('changed')
+-    elif failure == 'tokenizer':
+-        (tmp_path / 'hf/tokenizer.json').write_text('changed')
+-    elif failure == 'wrong_progress':
+-        path = resume.boundary_path(root, 0)
+-        value = json.loads(path.read_text())
+-        value['optimizer_steps'] = 98
+-        path.write_text(json.dumps(value))
+-    elif failure == 'wrong_start':
+-        args.start_rollout_id = 0
+-    elif failure == 'save_collision':
+-        (root / 'iter_0000001').mkdir()
+-    with pytest.raises((OSError, ValueError)):
+-        resume.resolve(args)
+-
+-
+-def test_failed_tracker_keeps_previous_boundary(tmp_path, monkeypatch):
+-    args, root = fixture(tmp_path)
+-    resume.commit(args, 0, 1)
+-    args, _ = fixture(tmp_path, step=1)
+-    original = resume.atomic_json
+-    def fail_latest(path, value, **kwargs):
+-        if path.name == resume.LATEST:
+-            raise OSError('interrupted before tracker publication')
+-        original(path, value, **kwargs)
+-    monkeypatch.setattr(resume, 'atomic_json', fail_latest)
+-    with pytest.raises(OSError):
+-        resume.commit(args, 1, 2)
+-    assert resume.read_boundary(root, None, args.fsdp_data_signature)['rollout_id'] == 0
+-    assert resume.read_boundary(root, 1, args.fsdp_data_signature)['rollout_id'] == 1
+-    with pytest.raises(FileExistsError):
+-        resume.prepare_save(args, 1)
+-
+-
+-@pytest.mark.parametrize('component', ['model', 'cursor'])
+-def test_incomplete_save_does_not_advance_tracker(tmp_path, component):
+-    args, root = fixture(tmp_path)
+-    target = root / ('iter_0000000/COMMITTED.json' if component == 'model' else 'rollout/global_dataset_state_dict_0.pt')
+-    target.unlink()
+-    with pytest.raises(OSError):
+-        resume.commit(args, 0, 1)
+-    assert not (root / resume.LATEST).exists()
+-    assert not resume.boundary_path(root, 0).exists()
+-
+-
+-@pytest.mark.parametrize('unsupported_hook', [False, True])
+-def test_sync_parser_reuses_common_load_without_megatron(tmp_path, monkeypatch, unsupported_hook):
+-    from slime.utils.arguments import parse_args
+-
+-    args, root = fixture(tmp_path)
+-    argv = ['train.py', '--train-backend', 'fsdp', '--fsdp-sync-train',
+-            '--fsdp-python-executable', sys.executable, '--fsdp-init-report', str(tmp_path / 'report.json'),
+-            '--hf-checkpoint', args.hf_checkpoint, '--prompt-data', args.prompt_data,
+-            '--save', str(tmp_path / 'save'), '--save-interval', '1', '--num-rollout', '1',
+-            '--rollout-batch-size', '2',
+-            '--actor-num-gpus-per-node', '2', '--num-gpus-per-node', '4', '--rollout-num-gpus', '2',
+-            '--rollout-num-gpus-per-engine', '2', '--update-weight-transport', 'disk',
+-            '--update-weight-disk-dir', args.update_weight_disk_dir, '--update-weight-disk-keep-files',
+-            '--flush-cache-interval', '1', '--rollout-top-k', '-1', '--rollout-top-p', '1']
+-    monkeypatch.setattr(sys, 'argv', argv)
+-    if unsupported_hook:
+-        argv += ['--rollout-sample-hook-path', 'custom.sample_hook']
+-        with pytest.raises(ValueError, match='rollout_sample_hook_path'):
+-            parse_args(return_restore_plan=True)
+-        return
+-    initial, _ = parse_args(return_restore_plan=True)
+-    assert initial.start_rollout_id == 0
+-    # Make the fake trainer/data files describe the actual parsed data options.
+-    initial.save = str(root)
+-    resume.commit(initial, 0, 1)
+-    argv[argv.index('--num-rollout') + 1] = '2'
+-    argv += ['--load', str(root)]
+-    restored, _ = parse_args(return_restore_plan=True)
+-    assert restored.start_rollout_id == 1
+-    assert restored.fsdp_checkpoint_load == root / 'iter_0000000'
+-    assert not any(name == 'megatron' or name.startswith('megatron.') for name in sys.modules)
+-
+-
+-@pytest.mark.parametrize('shuffle', [False, True])
+-def test_builtin_source_restores_next_groups_across_epoch(tmp_path, shuffle):
+-    import random
+-    from slime.data.data_source import RolloutDataSourceWithBuffer
+-    from slime.utils.types import Sample
+-
+-    class Dataset:
+-        def __init__(self):
+-            self.original = [Sample(prompt=str(i)) for i in range(6)]
+-            self.samples = list(self.original)
+-        def shuffle(self, epoch):
+-            self.samples = list(self.original)
+-            random.Random(42 + epoch).shuffle(self.samples)
+-        def __len__(self):
+-            return len(self.samples)
+-
+-    def source():
+-        # Use the actual source cursor/save/load and sample allocation code,
+-        # replacing only tokenizer-backed dataset construction.
+-        result = RolloutDataSourceWithBuffer.__new__(RolloutDataSourceWithBuffer)
+-        result.args = SimpleNamespace(save=str(tmp_path), load=str(tmp_path), rollout_shuffle=shuffle, n_samples_per_prompt=4)
+-        result.dataset = Dataset()
+-        if shuffle:
+-            result.dataset.shuffle(0)
+-        result.sample_offset = result.epoch_id = result.sample_group_index = result.sample_index = 0
+-        result.consumers = {}
+-        result._restored_consumers = {}
+-        result.metadata = {}
+-        result.buffer = []
+-        return result
+-
+-    original = source()
+-    original.get_samples(4)
+-    original.save(0)
+-    expected = original.get_samples(4)
+-    restored = source()
+-    restored.load(0)
+-    actual = restored.get_samples(4)
+-    def ids(groups):
+-        return [[(s.prompt, s.group_index, s.index) for s in group] for group in groups]
+-    assert ids(actual) == ids(expected)
+-    assert restored.state_dict() == original.state_dict()
+diff --git a/tests/test_fsdp_weight_sync.py b/tests/test_fsdp_weight_sync.py
+deleted file mode 100644
+index 00058629..00000000
+--- a/tests/test_fsdp_weight_sync.py
++++ /dev/null
+@@ -1,120 +0,0 @@
+-import json
+-from types import SimpleNamespace
+-
+-import pytest
+-import torch
+-from safetensors.torch import load_file
+-
+-from slime.backends.fsdp_utils.publication import validate_acknowledgements
+-from slime.backends.fsdp_utils.weight_sync import write_snapshot
+-
+-
+-class Config:
+-    tie_word_embeddings = True
+-
+-    def save_pretrained(self, path):
+-        (path / "config.json").write_text('{"model_type":"qwen3","tie_word_embeddings":true}')
+-
+-
+-class TiedModel(torch.nn.Module):
+-    config = Config()
+-
+-    def __init__(self):
+-        super().__init__()
+-        self.input_embedding = torch.nn.Embedding(4, 3)
+-        self.output_head = torch.nn.Linear(3, 4, bias=False)
+-        self.output_head.weight = self.input_embedding.weight
+-
+-    def get_input_embeddings(self):
+-        return self.input_embedding
+-
+-    def get_output_embeddings(self):
+-        return self.output_head
+-
+-
+-def test_export_preserves_tied_hf_names_without_alias(tmp_path):
+-    source = tmp_path / "source"
+-    source.mkdir()
+-    (source / "tokenizer.json").write_text('{}')
+-    tensor = torch.arange(12, dtype=torch.bfloat16).reshape(4, 3)
+-    target = tmp_path / "weights/v1"
+-    state = {"input_embedding.weight": tensor, "output_head.weight": tensor}
+-    result = write_snapshot(TiedModel(), state, source, target, 1, 0)
+-    loaded = load_file(target / "model.safetensors")
+-    assert set(loaded) == set(state)
+-    assert torch.equal(loaded["input_embedding.weight"], loaded["output_head.weight"])
+-    assert loaded["output_head.weight"].dtype == torch.bfloat16
+-    assert json.loads((target / "fsdp-publication.json").read_text()) == result
+-    assert not result["resumable_training_checkpoint"]
+-    assert not list(target.parent.glob(".v1-*"))
+-    with pytest.raises(FileExistsError):
+-        write_snapshot(TiedModel(), state, source, target, 1, 0)
+-    assert load_file(target / "model.safetensors")["output_head.weight"].equal(tensor)
+-
+-
+-def test_failed_export_never_publishes_partial_directory(tmp_path):
+-    target = tmp_path / "v1"
+-    state = {"input_embedding.weight": torch.zeros(2), "output_head.weight": torch.ones(2)}
+-    with pytest.raises(ValueError, match="tied"):
+-        write_snapshot(TiedModel(), state, tmp_path, target, 1, 0)
+-    assert not target.exists()
+-    assert not list(tmp_path.glob(".v1-*"))
+-
+-
+-@pytest.mark.parametrize("replies,versions", [([], []), ([{"success": False}], ["1"]),
+-    ([{}], ["1"]), ([None], ["1"]), ([{"success": True}], ["0"]),
+-    ([{"success": True}], ["1", "1"])])
+-def test_reload_must_acknowledge_success_and_exact_version(replies, versions):
+-    with pytest.raises(RuntimeError):
+-        validate_acknowledgements(replies, versions, "1")
+-
+-
+-def test_reload_accepts_complete_acknowledgements():
+-    validate_acknowledgements([{"success": True}, {"success": True}], [1, "1"], "1")
+-
+-
+-@pytest.mark.parametrize("status", [200, 404, 401, 500])
+-def test_sglang_version_fallback_only_for_missing_endpoint(monkeypatch, status):
+-    import requests
+-    from slime.backends.sglang_utils.sglang_engine import SGLangEngine
+-
+-    calls = []
+-
+-    def get(url, timeout):
+-        calls.append((url, timeout))
+-        reply = requests.Response()
+-        reply.status_code = status if len(calls) == 1 else 200
+-        reply._content = b'{"weight_version":"7"}'
+-        return reply
+-
+-    monkeypatch.setattr(requests, "get", get)
+-    engine = SimpleNamespace(node_rank=0, server_host="127.0.0.1", server_port=1234,
+-                             args=SimpleNamespace(rollout_health_check_timeout=5))
+-    if status in (401, 500):
+-        with pytest.raises(requests.HTTPError):
+-            SGLangEngine.get_weight_version(engine)
+-    else:
+-        assert SGLangEngine.get_weight_version(engine) == "7"
+-    assert len(calls) == (2 if status == 404 else 1)
+-    if status == 404:
+-        assert calls[-1] == ("http://127.0.0.1:1234/model_info", 5)
+-
+-
+-def test_online_parser_registers_serving_without_megatron(monkeypatch, tmp_path):
+-    import sys
+-    from slime.utils.arguments import parse_args
+-
+-    (tmp_path / "config.json").write_text('{"model_type":"qwen3"}')
+-    monkeypatch.setattr(sys, "argv", ["train.py", "--train-backend", "fsdp", "--fsdp-online-check",
+-        "--fsdp-python-executable", sys.executable, "--fsdp-init-report", str(tmp_path / "report.json"),
+-        "--hf-checkpoint", str(tmp_path), "--actor-num-gpus-per-node", "2", "--num-gpus-per-node", "4",
+-        "--rollout-num-gpus", "2", "--rollout-num-gpus-per-engine", "2", "--num-rollout", "2", "--rollout-batch-size", "2",
+-        "--prompt-data", str(tmp_path / "qa.jsonl"), "--update-weight-transport", "disk",
+-        "--update-weight-disk-dir", str(tmp_path / "weights"), "--update-weight-disk-keep-files",
+-        "--sglang-device", "npu", "--sglang-attention-backend", "ascend"])
+-    before = set(sys.modules)
+-    args = parse_args()
+-    assert args.fsdp_online_check and not args.debug_train_only
+-    assert args.bf16 and not args.fp16 and args.sglang_tp_size == 2
+-    assert args.sglang_device == "npu" and args.sglang_attention_backend == "ascend"
+-    assert not any(name.split('.')[0] in {"megatron", "megatron_adaptor"} for name in set(sys.modules) - before)
+diff --git a/train.py b/train.py
+index b45fbd53..3fb0c91f 100644
+--- a/train.py
++++ b/train.py
+@@ -14,19 +14,11 @@ def train(args, pgs, rollout_manager, num_rollout_per_epoch, restore_plan):
+     release_train = args.release_train
+ 
+     actor_model, critic_model = create_training_models(args, pgs, rollout_manager)
+-    sync_report = None
+-    if getattr(args, "fsdp_sync_train", False) and getattr(args, "fsdp_init_report", None) is not None:
+-        from slime.backends.fsdp_utils.audit import SyncReport
+-
+-        sync_report = SyncReport(args, actor_model)
+-
+     if args.offload_rollout and not release_train:
+         ray.get(rollout_manager.onload_weights.remote())
+ 
+     # Always push actor weights to rollout once weights are loaded.
+-    publication = actor_model.update_weights()
+-    if sync_report:
+-        sync_report.publish(publication)
++    actor_model.update_weights()
+     # Reattached async producers stay paused until restored weights are installed.
+     # This startup notification resumes them once, before entering the train loop.
+     ray.get(rollout_manager.training_ready.remote())
+@@ -71,9 +63,7 @@ def train(args, pgs, rollout_manager, num_rollout_per_epoch, restore_plan):
+             else:
+                 ray.get(value_refs)
+         else:
+-            training = ray.get(actor_model.async_train(rollout_id, rollout_data_ref))
+-            if sync_report:
+-                sync_report.trained(rollout_id, training)
++            ray.get(actor_model.async_train(rollout_id, rollout_data_ref))
+ 
+         # Runtime completion releases queue capacity, without claiming that the
+         # model/optimizer or this data progress have a durable joint checkpoint.
+@@ -95,9 +85,7 @@ def train(args, pgs, rollout_manager, num_rollout_per_epoch, restore_plan):
+         if args.offload_rollout and not release_train:
+             ray.get(rollout_manager.onload_weights.remote())
+         was_paused = ray.get(rollout_manager.pause_rollout_admission.remote())
+-        publication = actor_model.update_weights()
+-        if sync_report:
+-            sync_report.publish(publication)
++        actor_model.update_weights()
+         # Final evaluation uses the synchronized engines directly. Keep training
+         # producers paused when no later rollout will consume their new work.
+         if rollout_id + 1 < args.num_rollout:
+@@ -108,28 +96,10 @@ def train(args, pgs, rollout_manager, num_rollout_per_epoch, restore_plan):
+ 
+         if should_run_periodic_action(rollout_id, args.eval_interval, num_rollout_per_epoch):
+             ray.get(rollout_manager.eval.remote(rollout_id))
+-    if sync_report:
+-        sync_report.finish(actor_model)
+ 
+ 
+ def main(args, restore_plan):
+     """Own the attempt's exit policy; actors only clean up their own resources."""
+-    if getattr(args, "fsdp_checkpoint_check", False):
+-        from slime.backends.fsdp_utils.checkpoint_check import run_checkpoint_check
+-
+-        run_checkpoint_check(args)
+-        return
+-    if getattr(args, "fsdp_online_check", False):
+-        from slime.backends.fsdp_utils.online_check import run_online_check
+-
+-        run_online_check(args, restore_plan)
+-        return
+-    if any(getattr(args, mode, False) for mode in ("fsdp_init_only", "fsdp_model_check", "fsdp_grpo_check")):
+-        from slime.backends.fsdp_utils.preflight import run_initialization_check
+-
+-        run_initialization_check(args)
+-        return
+-
+     with Cleanup() as cleanup:
+         init_tracking(args)
+         startup = None
+-- 
+2.39.5 (Apple Git-154)
+

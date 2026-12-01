@@ -337,3 +337,13 @@ summary = "Reuse Turbo OptimizerFactory with Slime optimizer configuration, para
 issue = "local:fsdpturbo-optimizer-factory"
 base_commit = "18868a79b0b083a093798a94ed0f8cb4f71b9c14"
 sha256 = "4376039d2ddfe99e4e0d9c692afc2553e88cfad153e4bfc6608fafa1014f94d0"
+
+[[patches]]
+id = "slime:features:fsdpturbo-production-cleanup"
+category = "features"
+target = "slime"
+file = "fsdpturbo-production-cleanup.patch"
+summary = "Remove FSDP adaptation acceptance tools, test-only actor hooks and CLI modes, and six added test files"
+issue = "local:fsdpturbo-production-cleanup"
+base_commit = "18868a79b0b083a093798a94ed0f8cb4f71b9c14"
+sha256 = "9a16bde26832cf137a28d5fbfcc8d92a330c041775a2d0897a62cf575174280f"
