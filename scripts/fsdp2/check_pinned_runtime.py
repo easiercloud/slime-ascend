@@ -11,7 +11,7 @@ import sys
 
 
 def main():
-    lock = json.loads(Path(__file__).with_name("pinned-runtime.json").read_text())
+    lock = json.loads(Path(__file__).with_name("pinned-runtime.json").read_text(encoding="utf-8"))
     errors = []
     actual = {"python": platform.python_version(), "architecture": platform.machine(), "packages": {}}
     if platform.machine() != "aarch64" or platform.python_version_tuple()[:2] != ("3", "12"):
@@ -25,7 +25,7 @@ def main():
         if version.split("+")[0] != expected:
             errors.append(f"{name}: expected {expected}, got {version}")
     info = Path("/usr/local/Ascend/ascend-toolkit/latest/aarch64-linux/ascend_toolkit_install.info")
-    if not info.is_file() or f"version={lock['cann']}" not in info.read_text().splitlines():
+    if not info.is_file() or f"version={lock['cann']}" not in info.read_text(encoding="utf-8").splitlines():
         errors.append("CANN version does not match the Slime 9.1.0 pin")
     spec = importlib.util.find_spec("fsdp_turbo")
     if spec is None or spec.origin is None:
@@ -36,14 +36,33 @@ def main():
         actual["turbo_device_sha256"] = hashlib.sha256((source / "utils/device.py").read_bytes()).hexdigest()
         if actual["turbo_device_sha256"] != lock["turbo"]["device_sha256"]:
             errors.append("Turbo accelerator source does not match the upstream backport")
-        revision = subprocess.run(["git", "-C", str(source.parent), "rev-parse", "HEAD"],
-                                  capture_output=True, text=True, timeout=10)
+        revision = subprocess.run(
+            ["git", "-C", str(source.parent), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
         actual["turbo_commit"] = revision.stdout.strip()
-        ancestry = subprocess.run(["git", "-C", str(source.parent), "merge-base", "--is-ancestor",
-                                   lock["turbo"]["base_commit"], "HEAD"], capture_output=True, timeout=10)
-        changed = subprocess.run(["git", "-C", str(source.parent), "diff", "--name-only",
-                                  lock["turbo"]["base_commit"], "--"], capture_output=True, text=True, timeout=10)
-        if revision.returncode or ancestry.returncode or changed.returncode or changed.stdout.splitlines() != ["fsdp_turbo/utils/device.py"]:
+        ancestry = subprocess.run(
+            ["git", "-C", str(source.parent), "merge-base", "--is-ancestor", lock["turbo"]["base_commit"], "HEAD"],
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+        changed = subprocess.run(
+            ["git", "-C", str(source.parent), "diff", "--name-only", lock["turbo"]["base_commit"], "--"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if (
+            revision.returncode
+            or ancestry.returncode
+            or changed.returncode
+            or changed.stdout.splitlines() != ["fsdp_turbo/utils/device.py"]
+        ):
             errors.append("Turbo checkout must match the pinned base plus the accelerator backport")
     print(json.dumps({"actual": actual, "errors": errors, "runtime_match": not errors}, indent=2))
     return bool(errors)
