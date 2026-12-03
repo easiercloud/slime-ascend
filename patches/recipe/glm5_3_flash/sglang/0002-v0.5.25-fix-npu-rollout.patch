@@ -1,0 +1,309 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Slime Ascend Sync <sync@local.invalid>
+Date: Tue, 24 Nov 2026 19:18:09 +0800
+Subject: [PATCH] Fix NPU graph collectives, SwiGLU, weight sync and logprobs
+
+Base-commit: 61915e54eeb06a88805c551d4412f8a59d997311
+---
+ .../device_communicators/npu_tms_collectives.py    | 63 ++++++++++++++++++++++
+ python/sglang/srt/distributed/parallel_state.py    | 14 +++++
+ python/sglang/srt/entrypoints/http_server.py       | 13 +++++
+ .../npu/graph_runner/npu_cudagraph_backend.py      |  9 +++-
+ python/sglang/srt/layers/moe/moe_runner/ascend.py  | 13 +++++
+ .../scheduler_components/weight_updater.py         | 30 +++++------
+ python/sglang/srt/models/glm5_next.py              |  3 +-
+ python/sglang/srt/utils/auth_levels.json           |  1 +
+ 8 files changed, 126 insertions(+), 20 deletions(-)
+
+diff --git a/python/sglang/srt/distributed/device_communicators/npu_tms_collectives.py b/python/sglang/srt/distributed/device_communicators/npu_tms_collectives.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..0fad86bcaadd168d12b01c0e32110a7749402bf0
+--- /dev/null
++++ b/python/sglang/srt/distributed/device_communicators/npu_tms_collectives.py
+@@ -0,0 +1,63 @@
++"""Keep HCCL-registered graph communication buffers outside pauseable pools.
++
++Only capture warmup/capture uses staging. Eager execution is unchanged. Buffers
++are shared by matching operations on the same stream and live with the group;
++the captured copies preserve graph intermediates and output ownership.
++"""
++import threading
++from contextlib import contextmanager
++
++import torch
++import torch.distributed as dist
++
++_capture = threading.local()
++
++
++@contextmanager
++def stage_graph_collectives(enabled):
++    previous = getattr(_capture, "enabled", False)
++    _capture.enabled = bool(enabled)
++    try:
++        yield
++    finally:
++        _capture.enabled = previous
++
++
++class GraphCollectiveStaging:
++    def __init__(self, group):
++        self.group = group
++        self.buffers = {}
++
++    def _buffers(self, operation, output, input):
++        stream = torch.npu.current_stream(input.device)
++        key = (operation, tuple(input.shape), tuple(output.shape), input.dtype,
++               output.dtype, input.device, stream.npu_stream)
++        buffers = self.buffers.get(key)
++        if buffers is None:
++            # NPUCudaGraphBackend runs warmups on this same capture stream.
++            # A missed warmup must not silently allocate registered HCCL memory
++            # into the graph's pauseable allocator region.
++            if torch.npu.is_current_stream_capturing():
++                raise RuntimeError("HCCL graph staging shape was not warmed before capture")
++            buffers = (
++                torch.empty(tuple(input.shape), dtype=input.dtype, device=input.device),
++                torch.empty(tuple(output.shape), dtype=output.dtype, device=output.device),
++            )
++            self.buffers[key] = buffers
++        return buffers
++
++    def all_gather_into_tensor(self, output, input):
++        if not getattr(_capture, "enabled", False):
++            return dist.all_gather_into_tensor(output, input, group=self.group)
++        source, target = self._buffers("all_gather", output, input)
++        source.copy_(input)
++        dist.all_gather_into_tensor(target, source, group=self.group)
++        output.copy_(target)
++
++    def reduce_scatter_tensor(self, output, input):
++        if not getattr(_capture, "enabled", False):
++            return dist.reduce_scatter_tensor(output, input, group=self.group)
++        source, target = self._buffers("reduce_scatter", output, input)
++        source.copy_(input)
++        dist.reduce_scatter_tensor(target, source, group=self.group)
++        output.copy_(target)
+diff --git a/python/sglang/srt/distributed/parallel_state.py b/python/sglang/srt/distributed/parallel_state.py
+index 95808813c35cf29d68035abfd152192dbe5fafd8..a20c6b547a633a1946197467984d83ce794125a0 100644
+--- a/python/sglang/srt/distributed/parallel_state.py
++++ b/python/sglang/srt/distributed/parallel_state.py
+@@ -438,6 +438,14 @@ class GroupCoordinator:
+         assert self.cpu_group is not None
+         assert self.device_group is not None
+
++        self._npu_graph_staging = None
++        if _is_npu:
++            from sglang.srt.distributed.device_communicators.npu_tms_collectives import (
++                GraphCollectiveStaging,
++            )
++
++            self._npu_graph_staging = GraphCollectiveStaging(self.device_group)
++
+         # Import communicators
+         self.use_pynccl = use_pynccl
+         self.use_mscclpp = use_mscclpp
+@@ -1158,6 +1166,9 @@ class GroupCoordinator:
+         output: torch.Tensor,
+         input: torch.Tensor,
+     ) -> torch.Tensor:
++        if self._npu_graph_staging is not None:
++            self._npu_graph_staging.reduce_scatter_tensor(output, input)
++            return output
+         pynccl_comm = self.get_available_pynccl_comm()
+         if pynccl_comm is not None and (
+             not pynccl_comm.disabled or self.is_symmetric_memory_enabled()
+@@ -1325,6 +1336,9 @@ class GroupCoordinator:
+             return output
+
+     def _all_gather_into_tensor(self, output: torch.Tensor, input: torch.Tensor):
++        if self._npu_graph_staging is not None:
++            self._npu_graph_staging.all_gather_into_tensor(output, input)
++            return
+         # Aiter custom all-gather (ROCm). Set SGLANG_USE_AITER_AG=0 to disable.
+         # Aiter's should_custom_ag still owns shape/layout validation:
+         # 16B alignment, weak-contiguous, supported topology, and per-rank
+diff --git a/python/sglang/srt/entrypoints/http_server.py b/python/sglang/srt/entrypoints/http_server.py
+index d3382c7610b52df30161be20303397c9c0d91236..e779e438d00b1b2a279252c2ad7b7189091b6e03 100644
+--- a/python/sglang/srt/entrypoints/http_server.py
++++ b/python/sglang/srt/entrypoints/http_server.py
+@@ -23,6 +23,7 @@ import errno
+ import inspect
+ import ipaddress
+ import logging
++import math
+ import os
+ import signal
+ import socket
+@@ -894,6 +895,11 @@ async def model_info():
+     return msgspec_to_builtins(result)
+
+
++@app.get("/get_weight_version")
++async def get_weight_version():
++    return {"weight_version": _global_state.tokenizer_manager.config_value("weight_version")}
++
++
+ @app.get("/get_server_info")
+ async def get_server_info(request: Request):
+     """Get the server information (deprecated - use /server_info instead)."""
+@@ -1047,6 +1053,13 @@ async def serve_generate_request(obj: GenerateReqInput, request: Request):
+             ret = await _global_state.tokenizer_manager.generate_request(
+                 obj, request
+             ).__anext__()
++            # JSON serialization turns NaN and infinities into null.
++            # Reject invalid sampled-token scores before they reach a trainer.
++            if obj.return_logprob:
++                for output in ret if isinstance(ret, list) else (ret,):
++                    for score, token_id, *_ in output.get("meta_info", {}).get("output_token_logprobs", ()):
++                        if score is None or not math.isfinite(score):
++                            raise HTTPException(500, f"Invalid sampled-token logprob for token {token_id}")
+             return orjson_response(ret)
+         except ValueError as e:
+             logger.error(f"[http_server] Error: {e}")
+diff --git a/python/sglang/srt/hardware_backend/npu/graph_runner/npu_cudagraph_backend.py b/python/sglang/srt/hardware_backend/npu/graph_runner/npu_cudagraph_backend.py
+index 01beaa3bffe977ad0c538f71217124061bae7626..56d411db982dec0f268ef02653f2ea85d9fb388b 100644
+--- a/python/sglang/srt/hardware_backend/npu/graph_runner/npu_cudagraph_backend.py
++++ b/python/sglang/srt/hardware_backend/npu/graph_runner/npu_cudagraph_backend.py
+@@ -25,6 +25,9 @@ import torch
+
+ from sglang.srt.configs.model_config import is_deepseek_dsa, is_deepseek_v4
+ from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH
++from sglang.srt.distributed.device_communicators.npu_tms_collectives import (
++    stage_graph_collectives,
++)
+ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
+     set_graph_pool_id,
+ )
+@@ -392,7 +395,11 @@ class NPUCudaGraphBackend(BaseGraphBackend):
+         set_graph_pool_id(self._pool)
+         self._capture_stream = stream
+         try:
+-            yield
++            with stage_graph_collectives(
++                self._memory_saver_adapter is not None
++                and self._memory_saver_adapter.enabled
++            ):
++                yield
+         finally:
+             self._capture_stream = None
+
+diff --git a/python/sglang/srt/layers/moe/moe_runner/ascend.py b/python/sglang/srt/layers/moe/moe_runner/ascend.py
+index 92c1903daffbeb452ad762d2be04b5aa440b1d25..1afaa737f2ae2762bf4a2cea862d3f7ae51aa28e 100644
+--- a/python/sglang/srt/layers/moe/moe_runner/ascend.py
++++ b/python/sglang/srt/layers/moe/moe_runner/ascend.py
+@@ -32,6 +32,7 @@ from sglang.srt.hardware_backend.npu.moe.routing import (
+ )
+ from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
+     NPUMXFP8MoEMethod,
++    NPUUnquantMoEMethod,
+     NPUW4A8Int8MoEMethod,
+     NPUW4A8MXFP4MoEMethod,
+     NPUW8A8Int8MoEMethod,
+@@ -165,6 +166,18 @@ class AscendRunnerCore(MoeRunnerCore):
+             and config.swiglu_limit > 0
+         ):
+             self.activation = NPUSwigluWithLimit(config.swiglu_limit)
++        elif (
++            isinstance(kernel, NPUUnquantMoEMethod)
++            and config.activation == "silu"
++            and config.swiglu_limit is not None
++            and config.swiglu_limit > 0
++        ):
++            # GLM clamps gate/up before SiLU, including BF16/FP16 and A2A paths.
++            inner = NPUSwigluWithLimit(config.swiglu_limit)
++            if getattr(config, "use_tp_all_gather_activation", False):
++                self.activation = AllGatherActivationWrapper(inner, dim=-1)
++            else:
++                self.activation = inner
+         elif get_moe_a2a_backend().is_deepep() or get_moe_a2a_backend().is_ascend_ops():
+             # DeepEP / Ascend Ops path: the dispatcher hands over tokens grouped
+             # by expert, so use a unified kernel that decides quantisation.
+diff --git a/python/sglang/srt/managers/scheduler_components/weight_updater.py b/python/sglang/srt/managers/scheduler_components/weight_updater.py
+index 75602c090ef02eb47890a06d71aad4edd78983fd..31ea5b3c5c5a55b43af4ff552b5d9915898d8690 100644
+--- a/python/sglang/srt/managers/scheduler_components/weight_updater.py
++++ b/python/sglang/srt/managers/scheduler_components/weight_updater.py
+@@ -234,12 +234,8 @@ class SchedulerWeightUpdaterManager:
+         recv_req: UpdateWeightsFromDistributedReqInput,
+     ) -> Tuple[bool, str]:
+         """Update the online model parameter, fanning out to the selected runners."""
+-        if self._session is None:
+-            return UpdateWeightsFromDistributedReqOutput(
+-                success=False,
+-                message="update_weights_from_distributed must run between "
+-                "begin_weight_update() and end_weight_update()",
+-            )
++        # Slime pauses generation before sending weight buckets. Its update path
++        # skips begin/end_weight_update, so only explicit sessions need bookkeeping.
+         with self._observe_weight_load("distributed"):
+             self.scheduler.wait_for_launched_forward()
+             # only the target runner joined the update group; drafts load its receive
+@@ -260,9 +256,10 @@ class SchedulerWeightUpdaterManager:
+                     weights, recv_req.selector
+                 )
+             if success:
+-                self._session = msgspec.structs.replace(
+-                    self._session, loaded_weights=True
+-                )
++                if self._session is not None:
++                    self._session = msgspec.structs.replace(
++                        self._session, loaded_weights=True
++                    )
+                 self.record_weight_version_after_update(recv_req.weight_version)
+                 success, message = self.flush_cache_after_weight_update(
+                     recv_req, success, message
+@@ -286,12 +283,8 @@ class SchedulerWeightUpdaterManager:
+
+     def update_weights_from_tensor(self, recv_req: UpdateWeightsFromTensorReqInput):
+         """Update the online model parameter from tensors on the selected runners."""
+-        if self._session is None:
+-            return UpdateWeightsFromTensorReqOutput(
+-                success=False,
+-                message="update_weights_from_tensor must run between "
+-                "begin_weight_update() and end_weight_update()",
+-            )
++        # Slime pauses generation before sending weight buckets. Its update path
++        # skips begin/end_weight_update, so only explicit sessions need bookkeeping.
+         with self._observe_weight_load("tensor"):
+             self.scheduler.wait_for_launched_forward()
+             named_tensors = self.tp_worker.deserialize_own_rank(
+@@ -314,9 +307,10 @@ class SchedulerWeightUpdaterManager:
+             # Dropped before the flush, so torch_empty_cache can return their blocks.
+             del named_tensors
+             if success:
+-                self._session = msgspec.structs.replace(
+-                    self._session, loaded_weights=True
+-                )
++                if self._session is not None:
++                    self._session = msgspec.structs.replace(
++                        self._session, loaded_weights=True
++                    )
+                 self.record_weight_version_after_update(recv_req.weight_version)
+                 success, message = self.flush_cache_after_weight_update(
+                     recv_req, success, message
+diff --git a/python/sglang/srt/models/glm5_next.py b/python/sglang/srt/models/glm5_next.py
+index 416d35602dc1a612e7a1cf3d1439e03d1f3dfecc..1a2b95088f8e691c45acb5babec4224eac1144ba 100644
+--- a/python/sglang/srt/models/glm5_next.py
++++ b/python/sglang/srt/models/glm5_next.py
+@@ -158,7 +158,8 @@ _MHC_FUSED_BOUNDARY_MAX_TOKENS = 16
+ _KDA_FUSED_DECODE_MAX_BLOCKS_SM90 = 2048
+
+
+-@torch.compile
++# Keep vision SwiGLU eager on NPU to match the BF16 rounding used in training.
++@torch.compile(disable=is_npu())
+ def swiglu_clamped(y: torch.Tensor, limit: float):
+     gate, up = torch.chunk(y, 2, dim=-1)
+     gate = torch.clamp(gate, max=limit)
+diff --git a/python/sglang/srt/utils/auth_levels.json b/python/sglang/srt/utils/auth_levels.json
+index 3e67cc93b7cb6102cf4497f0733eff08a857be3d..e06c8ec03f34a728b2850af04e9bb251473885bf 100644
+--- a/python/sglang/srt/utils/auth_levels.json
++++ b/python/sglang/srt/utils/auth_levels.json
+@@ -42,6 +42,7 @@
+   "/metrics": "normal",
+   "/metrics/": "normal",
+   "/metrics/{path:path}": "normal",
++  "/get_weight_version": "normal",
+   "/model_info": "normal",
+   "/open_session": "normal",
+   "/openapi.json": "normal",

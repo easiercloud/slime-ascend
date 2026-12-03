@@ -8,10 +8,10 @@ id = "slime:npu-compat:v0.4.0-adapter"
 category = "npu-compat"
 target = "slime"
 file = "slime-main-20261026-adapter.patch"
-summary = "迁移现存 Ascend 训练、CP、设备选择与 Ray NPU 资源适配，并保留权重同步前 TMS stream 同步"
+summary = "迁移现存 Ascend 训练、CP、设备选择与 Ray NPU 资源适配，并保留权重同步前 TMS stream 同步；覆盖 actor 权重备份锁页配置、恢复后的健康检查和释放内存重试"
 issue = "SLIME-V040-NPU-001"
 base_commit = "18868a79b0b083a093798a94ed0f8cb4f71b9c14"
-sha256 = "edb7b98daf560415429e15cadc17b83cd71a4364f60d9db9d8bf02db641edaf4"
+sha256 = "fbe3cab62ab39f34f7e8c005690a0cc561d46ce74922580adf53063f86bca647"
 
 [[patches]]
 id = "slime:npu-compat:empty-cache-capture-teardown"
@@ -222,3 +222,48 @@ summary = "未按 CANN 物理内存粒度对齐的分配回退普通 ACL 分配�
 issue = "SLIME-LATEST-TMS-001"
 base_commit = "9765e27532b8f854717eba1d3fb9a0bb97a0c887"
 sha256 = "2512396fe5213f3b9afde609eab033b841ba3edb61d8dd33488d994485975469"
+
+[[patches]]
+id = "megatron:fp32-offload-mixed-shards"
+category = "third_party"
+target = "megatron"
+file = "megatron/0003-fix-fp32-offload-and-mixed-optimizer-shards.patch"
+summary = "Restore FP32 offload and mixed-dtype optimizer shards"
+base_commit = "4b4acac9a1d28ea6829c8d4f566d75698a21249d"
+sha256 = "8438589637a7374bb99d2d580108f117a4c4cf15f024fecc17fdd417dcd4e7a7"
+
+[[patches]]
+id = "sglang:v0.5.25-npu-graph-swiglu-weight-sync-logprobs"
+category = "recipe"
+target = "sglang"
+file = "glm5_3_flash/sglang/0002-v0.5.25-fix-npu-rollout.patch"
+summary = "Fix NPU graph collectives and SwiGLU precision, support legacy weight sync and version queries, and reject invalid sampled-token logprobs"
+base_commit = "61915e54eeb06a88805c551d4412f8a59d997311"
+sha256 = "ad1e9d359719d19fd02f86760d5b779b3196f5b871c679a14c078305db23e0b5"
+
+[[patches]]
+id = "sgl-kernel-npu:tms-preload-pool-restoration"
+category = "recipe"
+target = "sgl-kernel-npu"
+file = "glm5_3_flash/sgl-kernel-npu/9aa4e69d/0004-fix-tms-preload-and-nested-pool-restoration.patch"
+summary = "Preserve TMS preload and restore allocation pools after disable; propagate allocation failures for caching allocator retries"
+base_commit = "9aa4e69d8b83adfe73871446d2467af1a8d2c99d"
+sha256 = "d2b1b953b96c80c87ce146dc4b7a9bfb88eb467a17f706d82e1d6f399963a08e"
+
+[[patches]]
+id = "sgl-kernel-npu:bundled-inference-ops"
+category = "recipe"
+target = "sgl-kernel-npu"
+file = "glm5_3_flash/sgl-kernel-npu/9aa4e69d/0005-align-bundled-inference-ops.patch"
+summary = "Align bundled CANN 9.2 operators with the standalone revision and isolate their PyTorch registrations"
+base_commit = "9aa4e69d8b83adfe73871446d2467af1a8d2c99d"
+sha256 = "ad387671961868c2e8a4c90a62e85b03e18618c7ccc4d8b65292c9488e66e1e7"
+
+[[patches]]
+id = "slime:sglang-client-compat"
+category = "features"
+target = "slime"
+file = "sglang-client-compat.patch"
+summary = "Authenticate SGLang admin requests and use the ordinary API key for weight version queries"
+base_commit = "18868a79b0b083a093798a94ed0f8cb4f71b9c14"
+sha256 = "759794dc1153d98409c50c10679052c8b66a6156e0a74d6210a7940fe775c309"

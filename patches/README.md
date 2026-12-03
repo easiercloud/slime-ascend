@@ -9,6 +9,8 @@ patches/
 ├── npu-compat/       # NPU 硬件差异性适配（永久性）
 ├── upstream-fixes/   # 上游 bug 的临时 workaround（预期上游修复后删除）
 ├── third_party/      # 外部依赖的固定版本补丁
+├── features/         # 可选功能补丁
+├── recipe/           # 特定模型和依赖版本组合的专用补丁
 └── MANIFEST.toml     # 补丁清单和元数据
 ```
 
