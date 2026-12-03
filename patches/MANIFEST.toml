@@ -74,6 +74,15 @@ base_commit = "18868a79b0b083a093798a94ed0f8cb4f71b9c14"
 sha256 = "cd1a66c93b1d325d67ce14d91608eb4595c4d40b4b9725abd07bd1438e229203"
 
 [[patches]]
+id = "slime:sglang-client-compat"
+category = "features"
+target = "slime"
+file = "sglang-client-compat.patch"
+summary = "Authenticate SGLang admin requests and use the ordinary API key for weight version queries"
+base_commit = "18868a79b0b083a093798a94ed0f8cb4f71b9c14"
+sha256 = "759794dc1153d98409c50c10679052c8b66a6156e0a74d6210a7940fe775c309"
+
+[[patches]]
 id = "slime:features:fsdpturbo-backend"
 category = "features"
 target = "slime"
@@ -91,7 +100,7 @@ file = "fsdpturbo-training.patch"
 summary = "Fixed-rollout GRPO训练、在线HF权重发布与SGLang集成，以及分片模型/AdamW checkpoint"
 issue = "local:fsdpturbo-training"
 base_commit = "18868a79b0b083a093798a94ed0f8cb4f71b9c14"
-sha256 = "e0b4a0c72736406e0dbc33a1359063be33a77722353404c925f7e2330f7b1c73"
+sha256 = "fcf73ac21b2264bde1cb330d1196809e3fa56267b8c2f7ff71c7c00bb4a09ad8"
 
 [[patches]]
 id = "slime:features:fsdpturbo-resume"
@@ -298,15 +307,6 @@ file = "glm5_3_flash/sgl-kernel-npu/9aa4e69d/0005-align-bundled-inference-ops.pa
 summary = "Align bundled CANN 9.2 operators with the standalone revision and isolate their PyTorch registrations"
 base_commit = "9aa4e69d8b83adfe73871446d2467af1a8d2c99d"
 sha256 = "ad387671961868c2e8a4c90a62e85b03e18618c7ccc4d8b65292c9488e66e1e7"
-
-[[patches]]
-id = "slime:sglang-client-compat"
-category = "features"
-target = "slime"
-file = "sglang-client-compat.patch"
-summary = "Authenticate SGLang admin requests and use the ordinary API key for weight version queries"
-base_commit = "18868a79b0b083a093798a94ed0f8cb4f71b9c14"
-sha256 = "759794dc1153d98409c50c10679052c8b66a6156e0a74d6210a7940fe775c309"
 
 [[patches]]
 id = "slime:features:fsdpturbo-adaptation"

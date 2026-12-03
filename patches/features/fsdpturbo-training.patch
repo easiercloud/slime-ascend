@@ -1,4 +1,4 @@
-From 5e3b77d44b6ffe94a22a70517dc01a9dce8f5749 Mon Sep 17 00:00:00 2001
+From bcd1b661efe30dfdd5f74e4cf2b92711f74ea4ec Mon Sep 17 00:00:00 2001
 From: weixin_51503402 <wangbingxuan@huawei.com>
 Date: Fri, 27 Nov 2026 23:15:09 +0800
 Subject: [PATCH] feat(fsdpturbo): add fixed-rollout GRPO training, online
@@ -21,14 +21,14 @@ checkpoints with trainer continuation validation.
  slime/backends/fsdp_utils/publication.py      |  34 +++
  slime/backends/fsdp_utils/trainer.py          | 161 +++++++++++++
  slime/backends/fsdp_utils/weight_sync.py      |  89 ++++++++
- slime/backends/sglang_utils/sglang_engine.py  |   7 +
+ slime/backends/sglang_utils/sglang_engine.py  |   8 +
  slime/ray/actor_group.py                      |   6 +
  tests/test_fsdp_checkpoint.py                 | 124 ++++++++++
  tests/test_fsdp_entry.py                      |  13 ++
  tests/test_fsdp_grpo.py                       | 187 +++++++++++++++
  tests/test_fsdp_weight_sync.py                | 104 +++++++++
  train.py                                      |  12 +-
- 20 files changed, 1673 insertions(+), 13 deletions(-)
+ 20 files changed, 1674 insertions(+), 13 deletions(-)
  create mode 100644 slime/backends/fsdp_utils/checkpoint.py
  create mode 100644 slime/backends/fsdp_utils/checkpoint_check.py
  create mode 100644 slime/backends/fsdp_utils/grpo.py
@@ -1444,18 +1444,19 @@ index 00000000..46b09e4c
 +        raise FileExistsError(f"Snapshot already exists: {target}")
 +    target.parent.mkdir(parents=True, exist_ok=True)
 diff --git a/slime/backends/sglang_utils/sglang_engine.py b/slime/backends/sglang_utils/sglang_engine.py
-index 32a5ba95..ea908690 100644
+index 0dfab664..355fe72d 100644
 --- a/slime/backends/sglang_utils/sglang_engine.py
 +++ b/slime/backends/sglang_utils/sglang_engine.py
-@@ -376,6 +376,13 @@ class SGLangEngine(RayActor):
-             return
-         url = f"http://{self.server_host}:{self.server_port}/get_weight_version"
-         response = requests.get(url, timeout=self.args.rollout_health_check_timeout)
+@@ -388,6 +388,14 @@ class SGLangEngine(RayActor):
+             headers=bearer_auth_headers(self.api_key),
+             timeout=self.args.rollout_health_check_timeout,
+         )
 +        if response.status_code == 404:
 +            # SGLang 0.5.21 moved this field to model_info. Do not fall back
 +            # on authentication/server errors or fabricate a local version.
 +            response = requests.get(
 +                f"http://{self.server_host}:{self.server_port}/model_info",
++                headers=bearer_auth_headers(self.api_key),
 +                timeout=self.args.rollout_health_check_timeout,
 +            )
          response.raise_for_status()
@@ -1956,5 +1957,5 @@ index 463524ca..a73872e7 100644
  
          run_initialization_check(args)
 -- 
-2.43.0
+2.39.5 (Apple Git-154)
 
