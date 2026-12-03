@@ -1,0 +1,163 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Slime Ascend Sync <sync@local.invalid>
+Date: Tue, 24 Nov 2026 19:18:10 +0800
+Subject: [PATCH] Preserve TMS preload, nested pools and allocator retries
+
+Base-commit: 9aa4e69d8b83adfe73871446d2467af1a8d2c99d
+---
+ contrib/torch_memory_saver/csrc/core.cpp           | 12 ++++--
+ contrib/torch_memory_saver/csrc/utils.h            |  5 +--
+ .../python/torch_memory_saver/entrypoint.py        | 45 ++++++++++++++++------
+ 3 files changed, 44 insertions(+), 18 deletions(-)
+
+diff --git a/contrib/torch_memory_saver/csrc/core.cpp b/contrib/torch_memory_saver/csrc/core.cpp
+index 48701d0af00c0a927e056f2e19b784de378ff703..336bc56b8f9abdd4121db49f3c5f7e5659e6d871 100644
+--- a/contrib/torch_memory_saver/csrc/core.cpp
++++ b/contrib/torch_memory_saver/csrc/core.cpp
+@@ -12,9 +12,14 @@ TorchMemorySaver &TorchMemorySaver::instance() {
+ aclError TorchMemorySaver::malloc(void **ptr, int device, size_t size,
+                                   const std::string &tag,
+                                   const bool enable_cpu_backup) {
++  *ptr = nullptr;
+   aclrtDrvMemHandle allocHandle;
+-  CANNUtils::cann_mem_create(&allocHandle, size, device);
+-  int ret = aclrtReserveMemAddress(ptr, size, 0, nullptr, 0);
++  aclError ret = CANNUtils::cann_mem_create(&allocHandle, size, device);
++  if (ret != ACL_SUCCESS) {
++    // Let the upstream caching allocator release cached blocks and retry.
++    return ret;
++  }
++  ret = aclrtReserveMemAddress(ptr, size, 0, nullptr, 0);
+   SIMPLE_CHECK(ret == ACL_SUCCESS, "aclrtReserveMemAddress failed");
+   ret = aclrtMapMem(*ptr, size, 0, allocHandle, 0);
+   SIMPLE_CHECK(ret == ACL_SUCCESS, "aclrtMapMem failed");
+@@ -127,7 +132,8 @@ void TorchMemorySaver::resume(const std::string &tag) {
+     }
+
+     aclrtDrvMemHandle newAllocHandle;
+-    CANNUtils::cann_mem_create(&newAllocHandle, metadata.size, metadata.device);
++    aclError create_ret = CANNUtils::cann_mem_create(&newAllocHandle, metadata.size, metadata.device);
++    SIMPLE_CHECK(create_ret == ACL_SUCCESS, "aclrtMallocPhysical failed during resume");
+
+     int ret = aclrtMapMem(ptr, metadata.size, 0, newAllocHandle, 0);
+     SIMPLE_CHECK(ret == ACL_SUCCESS, "aclrtMapMem failed");
+diff --git a/contrib/torch_memory_saver/csrc/utils.h b/contrib/torch_memory_saver/csrc/utils.h
+index 944111e5d07f71e82605751fe73fe54fc9fd5c3b..954b93e00c772cdd1ed554348d09cd2361301d7a 100644
+--- a/contrib/torch_memory_saver/csrc/utils.h
++++ b/contrib/torch_memory_saver/csrc/utils.h
+@@ -24,7 +24,7 @@
+   } while (false)
+
+ namespace CANNUtils {
+-static void cann_mem_create(aclrtDrvMemHandle *alloc_handle, size_t size,
++static aclError cann_mem_create(aclrtDrvMemHandle *alloc_handle, size_t size,
+                             int device) {
+   aclrtPhysicalMemProp prop = {};
+   prop.allocationType = ACL_MEM_ALLOCATION_TYPE_PINNED;
+@@ -33,8 +33,7 @@ static void cann_mem_create(aclrtDrvMemHandle *alloc_handle, size_t size,
+   prop.memAttr = ACL_HBM_MEM_HUGE;
+   prop.reserve = 0;
+   prop.handleType = ACL_MEM_HANDLE_TYPE_NONE;
+-  aclError ret = aclrtMallocPhysical(alloc_handle, size, &prop, 0);
+-  SIMPLE_CHECK(ret == ACL_SUCCESS, "aclrtMallocPhysical failed");
++  return aclrtMallocPhysical(alloc_handle, size, &prop, 0);
+ }
+
+ static size_t cann_mem_granularity(int device) {
+diff --git a/contrib/torch_memory_saver/python/torch_memory_saver/entrypoint.py b/contrib/torch_memory_saver/python/torch_memory_saver/entrypoint.py
+index daf75d5251afffbf557abdf8af217aa79dbf4a47..600dfea043a4093b6a87ac60a636f6f675a3cfbe 100644
+--- a/contrib/torch_memory_saver/python/torch_memory_saver/entrypoint.py
++++ b/contrib/torch_memory_saver/python/torch_memory_saver/entrypoint.py
+@@ -1,7 +1,8 @@
+ import ctypes
+ import logging
+ import os
+-from contextlib import contextmanager
++import threading
++from contextlib import ExitStack, contextmanager
+ from typing import Optional
+
+ import torch
+@@ -33,10 +34,11 @@ class TorchMemorySaver:
+         cuda_graph,
+         pool=None,
+         stream=None,
+-        auto_dispatch_capture=False,
+         capture_error_mode="global",
+         tag: str = _TAG_DEFAULT,
+         enable_cpu_backup: bool = False,
++        *,
++        auto_dispatch_capture=False,
+     ):
+         """Similar to `torch.cuda.graph`, but ensures memory in it to be pauseable."""
+         self._ensure_initialized()
+@@ -81,6 +83,14 @@ class TorchMemorySaver:
+         assert (
+             self._impl_ctor_kwargs is not None
+         ), "Cannot configure after initialization"
++        # Keep the caller's explicit graph-compatible allocator policy through
++        # optional imports that set their own default mode. Opt-in only.
++        if (
++            hook_mode == "torch"
++            and os.environ.get("TMS_PRESERVE_PRELOAD_MODE") == "1"
++            and os.environ.get("TMS_HOOK_MODE") == "preload"
++        ):
++            hook_mode = "preload"
+         self._impl_ctor_kwargs["hook_mode"] = hook_mode
+
+     def _ensure_initialized(self):
+@@ -100,13 +110,20 @@ class _TorchMemorySaverImpl:
+             path_binary=self._hook_util.get_path_binary()
+         )
+         self._mem_pool = torch.npu.MemPool(allocator=self._hook_util.get_allocator())
++        self._region_state = threading.local()
+         _sanity_checks()
+
+     @contextmanager
+     def region(self, tag: str, enable_cpu_backup: bool):
+-        with torch.npu.use_mem_pool(self._mem_pool):
+-            with self._with_region_config(tag=tag, enable_cpu_backup=enable_cpu_backup):
+-                yield
++        with ExitStack() as pool_stack:
++            pool_stack.enter_context(torch.npu.use_mem_pool(self._mem_pool))
++            previous_pool_stack = getattr(self._region_state, "pool_stack", None)
++            self._region_state.pool_stack = pool_stack
++            try:
++                with self._with_region_config(tag=tag, enable_cpu_backup=enable_cpu_backup):
++                    yield
++            finally:
++                self._region_state.pool_stack = previous_pool_stack
+
+     @contextmanager
+     def cuda_graph(
+@@ -160,19 +177,23 @@ class _TorchMemorySaverImpl:
+             raise RuntimeError("disable() should be called only when tms is active")
+
+         self._binary_wrapper.cdll.tms_set_interesting_region(False)
++        pool_stack = getattr(self._region_state, "pool_stack", None)
++        if pool_stack is not None:
++            # The allocator routes to the first active scope. End that scope
++            # while allocations belong to the temporary, non-pauseable pool.
++            pool_stack.close()
++        pool = None
+         try:
+-            # Affected by the memory allocation mechanism of torch_npu, a new mempool must be adopted.
+-            # Otherwise, paused virtual addresses may be reused, causing memory conflicts and trigger errors.
+             pool = torch.npu.MemPool()
+             with torch.npu.use_mem_pool(pool):
+                 yield
+-
+             torch.npu.synchronize()
+-            # Note that this operation does not release the device memory immediately. The memory will
+-            # only be released after the memory region is resumed and empty_cache() is invoked.
+-            torch_npu._C._npu_releasePool(torch.npu.current_device(), pool.id)
+-            del pool
+         finally:
++            # use_mem_pool releases its scope; destruction owns the final release.
++            # Destroy the temporary pool before restoring the outer scope.
++            del pool
++            if pool_stack is not None:
++                pool_stack.enter_context(torch.npu.use_mem_pool(self._mem_pool))
+             self._binary_wrapper.cdll.tms_set_interesting_region(True)
+
+     def pause(self, tag: Optional[str]):

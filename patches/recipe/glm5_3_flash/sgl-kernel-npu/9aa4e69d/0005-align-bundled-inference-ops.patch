@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Slime Ascend Sync <sync@local.invalid>
+Date: Thu, 26 Nov 2026 11:31:16 +0800
+Subject: [PATCH] Align bundled inference operators with the standalone revision
+ and isolate their PyTorch namespace
+
+Pin the CANN 9.2 bundled operators to the revision used by the standalone
+package. Qualify bundled PyTorch registrations and calls with the bundled
+namespace so the two packages can load in the same process.
+
+---
+ third_party/ops_transformer/build.py                 | 14 ++++++++++++--
+ third_party/profiles/cann-9.2.0/ops_transformer.json |  2 +-
+ 2 files changed, 13 insertions(+), 3 deletions(-)
+
+diff --git a/third_party/ops_transformer/build.py b/third_party/ops_transformer/build.py
+index 79fffb8..4139ace 100644
+--- a/third_party/ops_transformer/build.py
++++ b/third_party/ops_transformer/build.py
+@@ -30,6 +30,17 @@ def configure(config, jobs):
+     return config
+
+
++def isolate_torch_namespace(source, name):
++    # Bundled and standalone bindings can be imported into the same dispatcher.
++    source = re.sub(
++        r"""(\bLibrary\(\s*)(["'])cann_ops_transformer\2""",
++        lambda match: match[1] + match[2] + name + match[2],
++        source,
++    )
++    source = re.sub(r"\btorch\.ops\.cann_ops_transformer\b", "torch.ops." + name, source)
++    return source.replace("cann_ops_transformer::", name + "::")
++
++
+ def stage_python(wheel, item, package):
+     name = item["name"]
+     destination = package / "_third_party" / item["python_package"]
+@@ -55,7 +66,6 @@ def stage_python(wheel, item, package):
+         raise RuntimeError("No selected Python bindings found in upstream wheel")
+     qualified = "sgl_kernel_npu._third_party." + name
+     # Upstream's builder still contains absolute imports of the unsuffixed package.
+-    # Rewrite Python module paths; Torch operator namespaces must remain intact.
+     pattern = (
+         r"(?m)^(\s*(?:from|import)\s+)(?:"
+         + re.escape(upstream_package)
+@@ -73,7 +83,7 @@ def stage_python(wheel, item, package):
+             'sys.modules["cann_ops_transformer.ops"]',
+             'sys.modules["{}.ops"]'.format(qualified),
+         )
+-        path.write_text(source)
++        path.write_text(isolate_torch_namespace(source, name))
+     # Do not discover globally installed entry points or import unrelated operators.
+     (destination / "__init__.py").write_text("from .ops import *  # noqa: F403\n")
+     (destination / "ops/__init__.py").write_text(
+diff --git a/third_party/profiles/cann-9.2.0/ops_transformer.json b/third_party/profiles/cann-9.2.0/ops_transformer.json
+index 93edad4..0862ac3 100644
+--- a/third_party/profiles/cann-9.2.0/ops_transformer.json
++++ b/third_party/profiles/cann-9.2.0/ops_transformer.json
+@@ -6,7 +6,7 @@
+     "arch35": ["flash_mla", "flash_mla_metadata", "mhc_pre_sinkhorn", "mhc_post"]
+   },
+   "repository": "https://gitcode.com/cann/ops-transformer.git",
+-  "commit": "e7da18105f08b06e01ef0fff78f439098d483746",
++  "commit": "f3e070d052376ab2c438f4beb933a1930302c1bf",
+   "commands": [
+     ["bash", "build.sh", "--pkg", "--soc={soc}", "--vendor_name={vendor_name}", "--ops={ops}", "-j{jobs}"],
+     ["bash", "build.sh", "--torch_extension", "--ops={ops}", "--vendor_name={vendor_name}"]

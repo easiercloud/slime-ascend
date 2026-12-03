@@ -28,14 +28,14 @@ index 55372a86..4dea1708 100644
 --- a/slime/backends/megatron_utils/__init__.py
 +++ b/slime/backends/megatron_utils/__init__.py
 @@ -4,7 +4,9 @@ import torch
- 
+
  from slime.utils import accelerator
- 
+
 -accelerator.initialize_accelerator()
 +selected_accelerator = accelerator.initialize_accelerator()
 +if selected_accelerator is not None:
 +    selected_accelerator.post_import_torch()
- 
+
  try:
      import deep_ep
 diff --git a/slime/backends/megatron_utils/actor.py b/slime/backends/megatron_utils/actor.py
@@ -45,7 +45,7 @@ index f4851ef5..623b3312 100644
 @@ -673,6 +673,11 @@ class MegatronTrainRayActor(TrainRayActor):
                  # Clear connection markers only after every rank is connected.
                  ray.get(self.rollout_manager.clear_updatable_num_new_engines.remote())
- 
+
 +        # Ascend's allocator rejects a TMS transition while an asynchronous
 +        # graph capture is still winding down.  Synchronize before disabling
 +        # TMS so weight transfer starts from a quiescent NPU stream.
@@ -61,12 +61,12 @@ index cddc361d..ff7ed110 100644
 @@ -1,3 +1,4 @@
 +import math
  from collections.abc import Callable, Sequence
- 
+
  import torch
 @@ -10,6 +11,73 @@ from slime.data.tensor import TensorRef
  _RoutedExpertsInput = torch.Tensor | TensorRef
- 
- 
+
+
 +def pad_thd_sequences_for_cp(
 +    tensors: list[torch.Tensor],
 +    pad_value: int,
@@ -139,8 +139,8 @@ index cddc361d..ff7ed110 100644
      response_length: int,
 @@ -51,6 +119,62 @@ def get_logits_and_tokens_offset_with_cp(
      return chunk_size, (chunk_0, chunk_1), (logits_0, logits_1), (token_0, token_1)
- 
- 
+
+
 +def get_thd_partitioned_indices(
 +    cu_seqlens_padded: torch.Tensor,
 +    total_tokens: int,
@@ -207,28 +207,28 @@ index 3737453b..6aa025c7 100644
 @@ -9,7 +9,11 @@ from megatron.core.packed_seq_params import PackedSeqParams
  from slime.utils import accelerator
  from slime.utils.types import RolloutBatch
- 
+
 -from .cp_utils import slice_with_cp
 +from .cp_utils import (
 +    get_thd_partitioned_indices,
 +    pad_thd_sequences_for_cp,
 +    slice_with_cp,
 +)
- 
- 
+
+
  @dataclass
 @@ -65,6 +69,8 @@ def get_batch(
- 
+
      cp_size = mpu.get_context_parallel_world_size()
      cp_rank = mpu.get_context_parallel_rank()
 +    tp_size = mpu.get_tensor_model_parallel_world_size()
 +    partition_indices = None
- 
+
      if allgather_cp:
          # DSA mode: concatenate all sequences first, then slice once with CP.
 @@ -84,6 +90,33 @@ def get_batch(
              cu_seqlens_list.append(cu_seqlens_list[-1] + pad)
- 
+
          tokens = tokens.chunk(cp_size, dim=0)[cp_rank]
 +    elif cp_size > 1:
 +        global_tokens, cu_seqlens, cu_seqlens_padded = pad_thd_sequences_for_cp(
@@ -259,11 +259,11 @@ index 3737453b..6aa025c7 100644
 +        pad = None
      else:
          tokens = [slice_with_cp(t, pad_token_id) for t in tokens]
- 
+
 @@ -102,16 +135,21 @@ def get_batch(
          # thd requires the cu_seqlens to be of the origin length
          cu_seqlens_list = [offset * cp_size for offset in cu_seqlens_list]
- 
+
 -    cu_seqlens = torch.tensor(cu_seqlens_list, dtype=torch.int, device=accelerator.device())
 -    max_seqlen = max(end - start for start, end in zip(cu_seqlens_list[:-1], cu_seqlens_list[1:], strict=True))
 -    packed_seq_params = PackedSeqParamsWithCPUOffsets(
@@ -289,9 +289,9 @@ index 3737453b..6aa025c7 100644
 +            max_seqlen_kv=max_seqlen,
 +            qkv_format="thd",
 +        )
- 
+
      tokens = tokens.unsqueeze(0)
- 
+
 @@ -129,7 +167,7 @@ def get_batch(
          prompt_length = total_length - response_length
          # Align mask to token stream positions (prompt_length-1 left pad, 1 right pad)
@@ -326,8 +326,8 @@ index 50081f82..3db25d5b 100644
 +++ b/slime/backends/megatron_utils/initialize.py
 @@ -15,6 +15,33 @@ from transformers.utils import HF_MODULES_CACHE
  logger = logging.getLogger(__name__)
- 
- 
+
+
 +def _install_npu_cuda_compat():
 +    """Bridge Megatron's small CUDA API surface to torch.npu on NPU workers."""
 +    npu = getattr(torch, "npu", None)
@@ -359,8 +359,8 @@ index 50081f82..3db25d5b 100644
      seed_: int,
      data_parallel_random_init: bool = False,
 @@ -58,6 +85,7 @@ def _initialize_distributed(args, get_embedding_ranks=None, get_position_embeddi
- 
- 
+
+
  def init(args):
 +    _install_npu_cuda_compat()
      set_args(args)
@@ -375,9 +375,9 @@ index 1da05c4d..36a7858f 100644
  from slime.backends.sglang_utils.sglang_config import ServerGroupConfig
  from slime.ray.utils import NOSET_VISIBLE_DEVICES_ENV_VARS_LIST, add_default_ray_env_vars
 +from slime.utils import accelerator
- 
+
  logger = logging.getLogger(__name__)
- 
+
 @@ -214,7 +215,7 @@ class ServerGroup:
              }
              rollout_engine = RolloutRayActor.options(
@@ -392,7 +392,7 @@ index 60a598f9..aa08283a 100644
 --- a/slime/backends/sglang_utils/server_control.py
 +++ b/slime/backends/sglang_utils/server_control.py
 @@ -158,6 +158,8 @@ async def _abort_server_once(url: str, request_timeout: float) -> None:
- 
+
  async def _get_server_load(url: str, request_timeout: float) -> Any:
      return await asyncio.wait_for(
 +        # Current SGLang load snapshots reject the legacy ``inflight`` section;
@@ -409,12 +409,12 @@ index ce6e6d03..2d1c8777 100644
  from slime.ray.utils import NOSET_VISIBLE_DEVICES_ENV_VARS_LIST, add_default_ray_env_vars
  from slime.utils.weight_sync import should_flush_cache
 +from slime.utils import accelerator
- 
- 
+
+
  class RayTrainGroup:
 @@ -110,7 +111,7 @@ class RayTrainGroup:
              actor_impl = self._actor_cls
- 
+
          actor_options = {
 -            "num_gpus": 1,
 +            **accelerator.ray_remote_options(1),
@@ -435,14 +435,14 @@ index bbee464c..7f081201 100644
 --- a/slime/ray/placement_group.py
 +++ b/slime/ray/placement_group.py
 @@ -11,14 +11,16 @@ from slime.utils.cleanup import Cleanup
- 
+
  from .actor_group import RayTrainGroup
  from .utils import add_default_ray_env_vars
 +from slime.utils import accelerator
- 
+
  logger = logging.getLogger(__name__)
- 
- 
+
+
 -@ray.remote(num_gpus=1)
 +@ray.remote
  class InfoActor:
@@ -450,19 +450,19 @@ index bbee464c..7f081201 100644
 -        return ray.util.get_node_ip_address(), ray.get_gpu_ids()[0]
 +        resource_name = accelerator.ray_resource_name()
 +        return ray.util.get_node_ip_address(), ray.get_runtime_context().get_accelerator_ids()[resource_name][0]
- 
- 
+
+
  def sort_key(x):
 @@ -47,7 +49,8 @@ def _create_placement_group(num_gpus):
      if num_gpus == 0:
          return None, [], []
- 
+
 -    bundles = [{"GPU": 1, "CPU": 1} for _ in range(num_gpus)]
 +    device_name = accelerator.ray_resource_name()
 +    bundles = [{device_name: 1, "CPU": 1} for _ in range(num_gpus)]
      pg = placement_group(bundles, strategy="PACK")
      num_bundles = len(bundles)
- 
+
 @@ -62,11 +65,11 @@ def _create_placement_group(num_gpus):
      log_interval = 30
      while not ray.wait([ready_ref], timeout=log_interval)[0]:
@@ -477,7 +477,7 @@ index bbee464c..7f081201 100644
 +            f"Waiting for placement group of {num_gpus} {device_name}s (elapsed {elapsed}s): "
 +            f"{total:g} {device_name}s registered with Ray, {available:g} available."
          )
- 
+
      # use info actor to get the GPU id
 @@ -74,6 +77,7 @@ def _create_placement_group(num_gpus):
      for i in range(num_bundles):
@@ -492,8 +492,8 @@ index e91bc5a2..e6f1730c 100644
 --- a/slime/ray/train_actor.py
 +++ b/slime/ray/train_actor.py
 @@ -19,7 +19,11 @@ logger = logging.getLogger(__name__)
- 
- 
+
+
  def get_local_gpu_id():
 -    return accelerator.resolve_visible_device_id(ray.get_gpu_ids()[0])
 +    resource_name = accelerator.ray_resource_name()
@@ -501,8 +501,8 @@ index e91bc5a2..e6f1730c 100644
 +    if not resource_ids:
 +        raise RuntimeError(f"Ray did not assign a {resource_name} accelerator to this actor")
 +    return accelerator.resolve_visible_device_id(resource_ids[0])
- 
- 
+
+
  class TrainRayActor(RayActor):
 diff --git a/slime/utils/accelerator/__init__.py b/slime/utils/accelerator/__init__.py
 index a1bd8c00..837bc215 100644
@@ -510,8 +510,8 @@ index a1bd8c00..837bc215 100644
 +++ b/slime/utils/accelerator/__init__.py
 @@ -530,5 +530,17 @@ def visible_devices_env_key() -> str:
      return _backend().visible_devices_env
- 
- 
+
+
 +def ray_resource_name() -> str:
 +    return _backend().ray_resource_name
 +
@@ -535,7 +535,7 @@ index 9d760c61..3c9d586b 100644
      device_type: str
      communication_backend_name: str
 +    ray_resource_name: str = "GPU"
- 
+
      @abc.abstractmethod
      def is_available(self) -> bool:
 diff --git a/slime/utils/accelerator/cuda.py b/slime/utils/accelerator/cuda.py
@@ -562,25 +562,25 @@ index 5fc613e2..7483db3b 100644
 --- a/slime/utils/accelerator/npu.py
 +++ b/slime/utils/accelerator/npu.py
 @@ -6,6 +6,7 @@ Importing this module never imports ``torch_npu``. The runtime bootstrap in
- 
+
  from __future__ import annotations
- 
+
 +import importlib
  from typing import Any
- 
+
  import torch
 @@ -27,6 +28,7 @@ class NPUAccelerator(TorchAccelerator):
      name = "npu"
      device_type = "npu"
      communication_backend_name = "hccl"
 +    ray_resource_name = "NPU"
- 
+
      @property
      def visible_devices_env(self) -> str:
 @@ -41,6 +43,17 @@ class NPUAccelerator(TorchAccelerator):
      def is_available(self) -> bool:
          return is_npu_available()
- 
+
 +    def post_import_torch(self) -> None:
 +        """Load Ascend's Megatron compatibility shim after torch_npu setup."""
 +        try:
@@ -594,21 +594,21 @@ index 5fc613e2..7483db3b 100644
 +
      def weight_update_backend(self, default: str = "nccl") -> str:
          return "cpu:gloo,npu:hccl" if default == "nccl" else default
- 
+
 diff --git a/slime/utils/external_utils/command_utils.py b/slime/utils/external_utils/command_utils.py
 index 656bc4a8..4f037d3e 100644
 --- a/slime/utils/external_utils/command_utils.py
 +++ b/slime/utils/external_utils/command_utils.py
 @@ -13,6 +13,7 @@ from pathlib import Path
- 
+
  from slime.utils.external_utils.typer_utils import dataclass_cli
  from slime.utils.misc import exec_command
 +from slime.utils import accelerator
- 
+
  _ = exec_command, dataclass_cli
- 
+
 @@ -53,7 +54,7 @@ def convert_checkpoint(
- 
+
      exec_command(
          f"source {repo_base_dir}/scripts/models/{megatron_model_type}.sh && "
 -        f"PYTHONPATH={repo_base_dir}:/root/Megatron-LM:${{PYTHONPATH:-}} "
@@ -630,7 +630,7 @@ index 656bc4a8..4f037d3e 100644
      master_addr = os.environ.get("MASTER_ADDR", "127.0.0.1")
 +    ray_port = int(os.environ.get("SLIME_RAY_PORT", "6379"))
 +    ray_dashboard_port = int(os.environ.get("SLIME_RAY_DASHBOARD_PORT", "8265"))
- 
+
      # Launching another trainer must preserve independently owned serving.
      # Successful training cleans up its own resources; failures retain them.
      if not external_ray:
@@ -659,7 +659,7 @@ index 656bc4a8..4f037d3e 100644
              )
 +            # `ray start` can return before the dashboard job agent registers.
 +            time.sleep(5)
- 
+
      if (f := before_ray_job_submit) is not None:
          f()
 @@ -132,13 +143,28 @@ def execute_train(
@@ -695,7 +695,7 @@ index 656bc4a8..4f037d3e 100644
                          "CUDA_ENABLE_COREDUMP_ON_EXCEPTION": "1",
 @@ -156,6 +182,13 @@ def execute_train(
      )
- 
+
      if get_bool_env_var("SLIME_SCRIPT_ENABLE_RAY_SUBMIT", "1"):
 +        # Older async test scripts pass train_async.py.  Upstream now keeps
 +        # one training entrypoint and selects fully-async behavior through
@@ -730,8 +730,8 @@ index 4bcb6759..8672e260 100644
 -    if clear_host_memory:
 +    if clear_host_memory and accelerator.supports("host_empty_cache"):
          torch._C._host_emptyCache()
- 
- 
+
+
 diff --git a/tests/test_accelerator.py b/tests/test_accelerator.py
 index 5b74ddcf..d7c83e86 100644
 --- a/tests/test_accelerator.py
@@ -741,6 +741,728 @@ index 5b74ddcf..d7c83e86 100644
      assert accelerator.process_group_backend("gloo") == "gloo"
      assert accelerator.distributed_device_id() is None
 +    assert accelerator.ray_resource_name() == "NPU"
- 
- 
+
+
  @pytest.mark.unit
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Slime Ascend Sync <sync@local.invalid>
+Date: Tue, 24 Nov 2026 19:18:06 +0800
+Subject: [PATCH] Apply Ascend training, rollout and visual weight conversion
+ fixes
+
+Base-commit: 18868a79b0b083a093798a94ed0f8cb4f71b9c14
+---
+ slime/utils/processing_utils.py                           |  7 +++++++
+ slime/utils/data.py                                       |  9 ++++++---
+ slime/backends/megatron_utils/hf_to_megatron/glm5_next.py |  7 +++++++
+ slime/backends/megatron_utils/megatron_to_hf/__init__.py  |  3 +++
+ slime/backends/megatron_utils/megatron_to_hf/glm5_next.py |  6 ++++++
+ slime_plugins/models/glm5_next/attention.py               | 52 +++++++++++++++++++++++++++++++++++++++-------------
+ slime_plugins/models/glm5_next/glm5_next.py               | 15 ++++++++++++++-
+ slime_plugins/models/glm5_next/ops.py                     |  6 +++++-
+ slime_plugins/models/glm5_next/vision.py                  | 41 ++++++++++++++++++++++++++++++++++++-----
+ slime/rollout/sglang_rollout.py                           | 30 +++++++++++++++++++++++++++++-
+ slime/backends/megatron_utils/data.py                     |  3 ++-
+ slime/backends/megatron_utils/actor.py                    |  1 +
+ slime/utils/tensor_backper.py                             |  9 +++++----
+ slime/utils/health_monitor.py                             | 74 ++++++++++++++++++++++++++++++++++++++------------------------------------
+ slime/backends/sglang_utils/engine_group.py               |  8 +++++++-
+ slime/backends/sglang_utils/sglang_engine.py              | 12 ++++++++++--
+ 16 files changed, 215 insertions(+), 68 deletions(-)
+
+diff --git a/slime/utils/processing_utils.py b/slime/utils/processing_utils.py
+index fb652e7..75e3efb 100644
+--- a/slime/utils/processing_utils.py
++++ b/slime/utils/processing_utils.py
+@@ -83,6 +83,13 @@ def _try_load_glm4v_processor(name_or_path: str, **kwargs):
+
+
+ def load_processor(name_or_path: str, **kwargs):
++    config_path = Path(name_or_path) / "processor_config.json"
++    if config_path.exists():
++        with config_path.open() as f:
++            config = json.load(f)
++        if config.get("processor_class") == "Glm5NextProcessor":
++            from transformers.models.glm5_next.processing_glm5_next import Glm5NextProcessor
++            return Glm5NextProcessor.from_pretrained(name_or_path, **kwargs)
+     try:
+         proc = AutoProcessor.from_pretrained(name_or_path, **kwargs)
+     except (OSError, ValueError) as e:
+diff --git a/slime/utils/data.py b/slime/utils/data.py
+index bc7c855b3e5129aa0fb42c1a415e5ca86a2016b8..7031b0e943def033b329eff4b9ef255a366baa50 100644
+--- a/slime/utils/data.py
++++ b/slime/utils/data.py
+@@ -111,11 +111,12 @@ def filter_long_prompt(origin_samples: list[Sample], tokenizer, processor, max_l
+                 if len(input_ids) <= max_length:
+                     kept.append((position, sample))
+         if multimodal:
+-            from slime.utils.processing_utils import process_vision_info
++            from slime.utils.processing_utils import build_processor_kwargs
+
+             for position, sample in multimodal:
+-                multimodal_inputs = process_vision_info(sample.prompt, processor)
+-                processor_output = processor(text=sample.prompt, **multimodal_inputs)
++                processor_output = processor(
++                    text=sample.prompt, **build_processor_kwargs(sample.multimodal_inputs)
++                )
+                 input_ids = processor_output["input_ids"][0]
+                 if len(input_ids) <= max_length:
+                     kept.append((position, sample))
+@@ -228,6 +229,8 @@ class Dataset:
+         apply_chat_template=False,
+         apply_chat_template_kwargs=None,
+     ):
++        if multimodal_keys and processor is None:
++            raise ValueError("Multimodal dataset requires a valid processor; refusing to drop image inputs.")
+         origin_samples = []
+         for data in read_file(path):
+             # Both chat templates and multimodal inputs require conversation format (list of message dicts)
+diff --git a/slime/backends/megatron_utils/hf_to_megatron/glm5_next.py b/slime/backends/megatron_utils/hf_to_megatron/glm5_next.py
+index 73ff4f572b8235e12c8e224b65fe5665809865bf..7204a046d56ece67d732af9bb4b09d11c1dcedec 100644
+--- a/slime/backends/megatron_utils/hf_to_megatron/glm5_next.py
++++ b/slime/backends/megatron_utils/hf_to_megatron/glm5_next.py
+@@ -1,5 +1,7 @@
+ import re
+
++import torch
++
+ from .common import strip_mcore_wrappers
+ from .deepseek import deepseek_hf_tensor
+
+@@ -22,6 +24,11 @@ class _LanguageModelReader:
+
+ def glm5_next_hf_tensor(name, reader, config):
+     name = strip_mcore_wrappers(name)
++    if name == "model.visual.merger.gate_up_proj.weight" and name not in reader:
++        return torch.cat(
++            [reader.get_tensor("model.visual.merger.gate_proj.weight"),
++             reader.get_tensor("model.visual.merger.up_proj.weight")], dim=0
++        )
+     if name.startswith("model.visual."):
+         return reader.get_tensor(name)
+     reader = _LanguageModelReader(reader)
+diff --git a/slime/backends/megatron_utils/megatron_to_hf/__init__.py b/slime/backends/megatron_utils/megatron_to_hf/__init__.py
+index 88a94c2372917a8e85c3a042314c5410cb6eaf50..3c28c2097a17e553673b79c566653faee7890faf 100644
+--- a/slime/backends/megatron_utils/megatron_to_hf/__init__.py
++++ b/slime/backends/megatron_utils/megatron_to_hf/__init__.py
+@@ -22,6 +22,9 @@ def convert_to_hf(args, model_name, name, param, quantization_config=None, trans
+     while hf_name.startswith("module."):
+         hf_name = hf_name.removeprefix("module.")
+     if hf_name.startswith("model.visual."):
++        normalized_model = model_name.lower().replace("_", "").replace("-", "")
++        if "glm5next" in normalized_model or "glm53" in normalized_model:
++            return convert_glm5_next_to_hf(args, hf_name, param)
+         return [(hf_name, param)]
+
+     param = remove_padding(name, param, args.vocab_size)
+diff --git a/slime/backends/megatron_utils/megatron_to_hf/glm5_next.py b/slime/backends/megatron_utils/megatron_to_hf/glm5_next.py
+index 14aa296a72aeec5b867ab4614b0fad55762e71f8..9bbaa48b9bfeb09a7093c0b14fbeb0143a8b0dcc 100644
+--- a/slime/backends/megatron_utils/megatron_to_hf/glm5_next.py
++++ b/slime/backends/megatron_utils/megatron_to_hf/glm5_next.py
+@@ -6,6 +6,12 @@ from .deepseekv3 import convert_deepseekv3_to_hf
+
+ def convert_glm5_next_to_hf(args, name, param):
+     name = strip_mcore_wrappers(name)
++    if name == "model.visual.merger.gate_up_proj.weight":
++        gate, up = param.chunk(2, dim=0)
++        return [("model.visual.merger.gate_proj.weight", gate),
++                ("model.visual.merger.up_proj.weight", up)]
++    if name.startswith("model.visual."):
++        return [(name, param)]
+     match = re.fullmatch(r"decoder\.layers\.(\d+)\.(.+)", name)
+     if match:
+         layer, rest = match.groups()
+diff --git a/slime_plugins/models/glm5_next/attention.py b/slime_plugins/models/glm5_next/attention.py
+index d2a3ae0..7e27316 100644
+--- a/slime_plugins/models/glm5_next/attention.py
++++ b/slime_plugins/models/glm5_next/attention.py
+@@ -3,15 +3,30 @@
+ import torch
+ import torch.nn as nn
+ import torch.nn.functional as F
+-from fla.modules import FusedRMSNormGated, ShortConvolution
+-from fla.modules.conv import causal_conv1d
+-from fla.ops.cp import build_cp_context
+-from fla.ops.kda import chunk_kda
++
+ from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
++from slime.utils import accelerator
++
++if accelerator.device_type() == "npu":
++    from glm5_3_flash.ascendc_kda import chunk_kda
++    from glm5_3_flash.ascendc_sparse_attention import SparseMLA
++    from glm5_3_flash.alignment_kpool import pooled_indexer_topk
++    from glm5_3_flash.gated_rmsnorm import FusedRMSNormGated
++    from glm5_3_flash.npu_backend import (
++        ShortConvolution,
++        build_cp_context,
++        causal_conv1d,
++    )
+
+-from slime_plugins.models.glm5.ops.sparse_mla import SparseMLA
++else:
++    from slime_plugins.models.glm5.ops.sparse_mla import SparseMLA
+
+-from .ops import pooled_indexer_topk
++    from fla.modules import FusedRMSNormGated, ShortConvolution
++    from fla.modules.conv import causal_conv1d
++    from fla.ops.cp import build_cp_context
++    from fla.ops.kda import chunk_kda
++
++    from .ops import pooled_indexer_topk
+
+
+ class RMSNorm(nn.Module):
+@@ -21,6 +36,10 @@ class RMSNorm(nn.Module):
+         self.eps = eps
+
+     def forward(self, x):
++        if x.device.type == "npu":
++            import torch_npu
++
++            return torch_npu.npu_rms_norm(x, self.weight, epsilon=self.eps)[0]
+         normalized = x.float() * torch.rsqrt(x.float().square().mean(-1, keepdim=True) + self.eps)
+         return (normalized * self.weight.float()).to(x.dtype)
+
+@@ -63,9 +82,7 @@ class KimiDeltaAttention(nn.Module):
+         cu = packed_seq_params.cu_seqlens_q
+         cp_context = None
+         if self.cp_group is not None and self.cp_group.size() > 1:
+-            # --allgather-cp partitions the packed stream into contiguous
+-            # intervals. FLA exchanges convolution halos and recurrent states;
+-            # projections and KDA remain local to each interval.
++            # --allgather-cp partitions the packed stream into contiguous intervals.
+             cp_context = build_cp_context(cu, self.cp_group, conv1d_kernel_size=self.q_conv1d.kernel_size[0])
+         qkv = []
+         for name in ("q", "k", "v"):
+@@ -79,10 +96,17 @@ class KimiDeltaAttention(nn.Module):
+                 )
+             qkv.append(convolved.unflatten(-1, (self.heads, self.head_dim)))
+         gate = self.f_b_proj(self.f_a_proj(x)).unflatten(-1, (self.heads, self.head_dim))
++        beta_logits = self.b_proj(x)
++        kda_kwargs = {}
++        if accelerator.device_type() == "npu":
++            # Ascend inference computes beta in FP32 and accepts CPU packed offsets.
++            beta = beta_logits.float().sigmoid()
++            kda_kwargs["cu_seqlens_cpu"] = getattr(packed_seq_params, "cu_seqlens_q_cpu", None)
++        else:
++            beta = beta_logits.sigmoid()
+         output, _ = chunk_kda(
+             *qkv,
+             g=gate,
+-            beta=self.b_proj(x).sigmoid(),
+             use_qk_l2norm_in_kernel=True,
+             use_gate_in_kernel=True,
+             safe_gate=self.lower_bound is not None,
+@@ -91,6 +115,8 @@ class KimiDeltaAttention(nn.Module):
+             dt_bias=self.dt_bias,
+             cu_seqlens=cu,
+             cp_context=cp_context,
++            beta=beta,
++            **kda_kwargs,
+         )
+         output_gate = self.g_b_proj(self.g_a_proj(x)).reshape(-1, self.head_dim)
+         output = self.o_norm(output.reshape(-1, self.head_dim), output_gate).reshape(
+@@ -120,7 +146,7 @@ class PooledIndexer(nn.Module):
+         # SGLang/HF's channel order, so no half-channel permutation is needed.
+         index_q = self.wq_b(q).view(-1, self.heads, self.dim)
+         index_k = self.k_norm(self.wk(x))
+-        weights = F.linear(x.float(), self.weights_proj.weight.float()) * (self.heads * self.dim) ** -0.5
++        weights = F.linear(x.float(), self.weights_proj.weight.float())
+         gates = F.linear(x, self.index_kpool_compress_gate)
+         cp_size = cp_group.size() if cp_group is not None else 1
+         cp_rank = cp_group.rank() if cp_group is not None else 0
+@@ -137,6 +163,7 @@ class PooledIndexer(nn.Module):
+             self.topk,
+             self.pool_size,
+             query_start=cp_rank * x.shape[0],
++            weights_unscaled=True,
+         )
+
+
+@@ -172,8 +199,7 @@ class NopeDSAttention(nn.Module):
+             # The gather's backward reduce-scatters contributions to each KV owner.
+             kv = gather_from_sequence_parallel_region(kv, group=self.cp_group)
+         indices = self.indexer(x, q_latent, packed_seq_params, self.cp_group)
+-        # The shared GLM5 sparse kernel uses a 512+64 layout. A zero tail is
+-        # mathematically exact for no-RoPE MLA and keeps its proven backward.
++        # Keep the upstream 512+64 input layout; the NPU adapter handles no-RoPE padding.
+         out, _ = SparseMLA.apply(F.pad(q, (0, 64)), F.pad(kv[:, None], (0, 64)), indices, self.qk_dim**-0.5)
+         out = torch.bmm(out.transpose(0, 1), wv.transpose(1, 2)).transpose(0, 1)
+         return self.o_proj(out.flatten(1)).unsqueeze(1), None
+diff --git a/slime_plugins/models/glm5_next/glm5_next.py b/slime_plugins/models/glm5_next/glm5_next.py
+index b3e5993..2edad97 100644
+--- a/slime_plugins/models/glm5_next/glm5_next.py
++++ b/slime_plugins/models/glm5_next/glm5_next.py
+@@ -8,10 +8,16 @@ from megatron.core.models.gpt.gpt_layer_specs import get_gpt_decoder_block_spec,
+ from megatron.core.transformer.spec_utils import ModuleSpec
+ from megatron.core.transformer.transformer_layer import TransformerLayer, get_transformer_layer_offset
+
++from slime.utils import accelerator
+ from slime.utils.model_config import load_hf_config
+
+ from .attention import KimiDeltaAttention, NopeDSAttention
+-from .ops import ClampedSwiGLU, mhc_post, mhc_pre
++from .ops import ClampedSwiGLU
++
++if accelerator.device_type() == "npu":
++    from glm5_3_flash.ascendc_mhc import mhc_post, mhc_pre
++else:
++    from .ops import mhc_post, mhc_pre
+
+
+ class Glm5NextSpecProvider(TESpecProvider):
+@@ -81,6 +87,13 @@ class Glm5NextLayer(TransformerLayer):
+         return hidden_states, context
+
+
++# Register backend setup once; the shared layer body stays identical to upstream.
++if accelerator.device_type() == "npu":
++    from glm5_3_flash.alignment_moe_weighting import install_glm53_moe_layer_adapter
++
++    install_glm53_moe_layer_adapter(Glm5NextLayer)
++
++
+ def get_glm5_next_spec(args, config, vp_stage):
+     hf_config = load_hf_config(args.hf_checkpoint, trust_remote_code=True).text_config
+     if config.tensor_model_parallel_size != 1:
+diff --git a/slime_plugins/models/glm5_next/ops.py b/slime_plugins/models/glm5_next/ops.py
+index 46adb03..b1725cf 100644
+--- a/slime_plugins/models/glm5_next/ops.py
++++ b/slime_plugins/models/glm5_next/ops.py
+@@ -46,7 +46,9 @@ def mhc_post(y, x, post, residual):
+
+
+ @torch.no_grad()
+-def pooled_indexer_topk(q, k, weights, gates, ape, cu_seqlens, topk, pool_size, *, query_start=0):
++def pooled_indexer_topk(
++    q, k, weights, gates, ape, cu_seqlens, topk, pool_size, *, query_start=0, weights_unscaled=False
++):
+     """Select complete compressed pools and always include the causal tail.
+
+     Keys/gates cover the full packed stream; queries may be one contiguous CP
+@@ -54,6 +56,8 @@ def pooled_indexer_topk(q, k, weights, gates, ape, cu_seqlens, topk, pool_size,
+     storage independently of the total sequence length. Indexer parameters
+     are frozen, as in the reference RL recipe.
+     """
++    if weights_unscaled:
++        weights = weights * (q.shape[-2] * q.shape[-1]) ** -0.5
+     boundaries = cu_seqlens.tolist()
+     width = ((topk + pool_size - 1 + 63) // 64) * 64
+     indices = torch.full((q.shape[0], 1, width), -1, dtype=torch.int32, device=q.device)
+diff --git a/slime_plugins/models/glm5_next/vision.py b/slime_plugins/models/glm5_next/vision.py
+index 4098d0e..3a144ad 100644
+--- a/slime_plugins/models/glm5_next/vision.py
++++ b/slime_plugins/models/glm5_next/vision.py
+@@ -1,7 +1,9 @@
+ """Checkpoint-compatible CogViT using the Transformers GLM-OCR building blocks."""
+
++import torch
+ import torch.nn as nn
+ import torch.nn.functional as F
++from slime.utils import accelerator
+ from transformers.models.glm_ocr.modeling_glm_ocr import (
+     GlmOcrVisionBlock,
+     GlmOcrVisionMlp,
+@@ -12,6 +14,13 @@ from transformers.models.glm_ocr.modeling_glm_ocr import (
+
+ from .attention import RMSNorm
+
++if accelerator.device_type() == "npu":
++    from glm5_3_flash.alignment_vision import (
++        Glm5NextVisionAttention,
++        configure_vision_merger,
++        configure_vision_rope,
++    )
++
+
+ class Glm5NextVisionBlock(GlmOcrVisionBlock):
+     def __init__(self, config):
+@@ -21,12 +30,21 @@ class Glm5NextVisionBlock(GlmOcrVisionBlock):
+         # SGLang's VisionAttention uses the per-head default epsilon.
+         self.attn.q_norm = RMSNorm(config.hidden_size // config.num_heads, 1e-6)
+         self.attn.k_norm = RMSNorm(config.hidden_size // config.num_heads, 1e-6)
++        if accelerator.device_type() == "npu":
++            self.attn = Glm5NextVisionAttention(config, norm_cls=RMSNorm)
+         self.mlp = Glm5NextVisionMLP(config)
+
+     def forward(self, hidden_states, cu_seqlens, position_embeddings=None, **kwargs):
+         attention = self.attn(
+             self.norm1(hidden_states), cu_seqlens=cu_seqlens, position_embeddings=position_embeddings, **kwargs
+         )
++        if accelerator.device_type() == "npu":
++            import torch_npu
++
++            normalized, _, residual = torch_npu.npu_add_rms_norm(
++                hidden_states, attention, self.norm2.weight, self.norm2.eps
++            )
++            return residual + self.mlp(normalized)
+         # Match the fused residual-add/RMSNorm: normalize the FP32 sum,
+         # while the residual branch itself is stored in the model dtype.
+         residual = hidden_states.float() + attention.float()
+@@ -40,8 +58,14 @@ class Glm5NextVisionMLP(GlmOcrVisionMlp):
+         self.limit = config.swiglu_limit
+
+     def forward(self, x):
+-        gate = self.gate_proj(x).float().clamp(max=self.limit)
+-        up = self.up_proj(x).float().clamp(-self.limit, self.limit)
++        if accelerator.device_type() == "npu":
++            # Match inference's single gate/up GEMM and its activation dtype.
++            weight = torch.cat((self.gate_proj.weight, self.up_proj.weight), dim=0)
++            bias = torch.cat((self.gate_proj.bias, self.up_proj.bias), dim=0)
++            gate, up = F.linear(x, weight, bias).chunk(2, dim=-1)
++        else:
++            gate, up = self.gate_proj(x).float(), self.up_proj(x).float()
++        gate, up = gate.clamp(max=self.limit), up.clamp(-self.limit, self.limit)
+         return self.down_proj((F.silu(gate) * up).to(x.dtype))
+
+
+@@ -49,11 +73,17 @@ class Glm5NextVisionMerger(GlmOcrVisionPatchMerger):
+     def __init__(self, config):
+         super().__init__(config.out_hidden_size, config.projection_intermediate_size, config.hidden_act)
+         self.limit = config.swiglu_limit
++        if accelerator.device_type() == "npu":
++            configure_vision_merger(self)
+
+     def forward(self, x):
+         x = self.act1(self.post_projection_norm(self.proj(x)))
+-        gate = self.gate_proj(x).float().clamp(max=self.limit)
+-        up = self.up_proj(x).float().clamp(-self.limit, self.limit)
++        if hasattr(self, "gate_up_proj"):
++            # NPU inference rounds each eager operation in the input dtype.
++            gate, up = self.gate_up_proj(x).chunk(2, dim=-1)
++        else:
++            gate, up = self.gate_proj(x).float(), self.up_proj(x).float()
++        gate, up = gate.clamp(max=self.limit), up.clamp(-self.limit, self.limit)
+         return self.down_proj((F.silu(gate) * up).to(x.dtype))
+
+
+@@ -62,7 +92,6 @@ class Glm5NextPatchEmbed(GlmOcrVisionPatchEmbed):
+         # Every input is exactly one non-overlapping Conv3d patch. GEMM
+         # implements the same contraction without cuDNN's BF16 Conv3d fallback.
+         patches = hidden_states.reshape(-1, self.proj.weight[0].numel()).to(self.proj.weight.dtype)
+-        # SGLang's Conv3dLayer uses this same GEMM and fused bias epilogue.
+         return F.linear(patches, self.proj.weight.flatten(1), self.proj.bias)
+
+
+@@ -73,6 +102,8 @@ class Glm5NextVisionModel(GlmOcrVisionModel):
+         self.merger = Glm5NextVisionMerger(config)
+         self.blocks = nn.ModuleList([Glm5NextVisionBlock(config) for _ in range(config.depth)])
+         self.post_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
++        if accelerator.device_type() == "npu":
++            configure_vision_rope(self.rotary_pos_emb)
+
+     def _apply(self, fn, recurse=True):
+         # Frequencies are not checkpoint parameters. Preserve their original
+diff --git a/slime/rollout/sglang_rollout.py b/slime/rollout/sglang_rollout.py
+--- a/slime/rollout/sglang_rollout.py
++++ b/slime/rollout/sglang_rollout.py
+@@ -3,6 +3,7 @@ import copy
+ import inspect
+ import json
+ import logging
++import os
+ import uuid
+ from argparse import Namespace
+ from collections.abc import Awaitable, Callable
+@@ -18,6 +19,7 @@ from slime.observability.trace_utils import build_sglang_meta_trace_attrs, trace
+ from slime.rollout.base_types import RolloutFnEvalOutput, RolloutFnTrainOutput, finalize_rollout_groups
+ from slime.rollout.filter_hub.base_types import MetricGatherer, call_dynamic_filter, should_drop_dynamic_filter_output
+ from slime.rollout.sample_hooks import apply_rollout_sample_hooks
++from slime.utils import accelerator
+ from slime.utils.async_utils import AsyncPacer, run
+ from slime.utils.data import Dataset
+ from slime.utils.eval_config import EvalDatasetConfig
+@@ -161,7 +163,30 @@ async def generate(args: Namespace, sample: Sample, sampling_params: dict[str, A
+         assert isinstance(sample.prompt, str)
+
+     state = GenerateState(args)
+-    url = f"http://{args.sglang_router_ip}:{args.sglang_router_port}/generate"
++    router_url = f"http://{args.sglang_router_ip}:{args.sglang_router_port}"
++    url = f"{router_url}/generate"
++    if args.use_rollout_routing_replay and accelerator.device_type() == "npu":
++        # The NPU gateway drops return_routed_experts during request
++        # deserialization. With exactly one regular worker, direct dispatch
++        # preserves the R3 payload without changing worker selection.
++        workers = (await get(f"{router_url}/workers"))["workers"]
++        if len(workers) == 1 and workers[0].get("worker_type", "regular") == "regular":
++            url = f"{workers[0]['url'].rstrip('/')}/generate"
++        elif os.environ.get("GLM53_R3_DIRECT_WORKERS") == "1":
++            # Multi-engine compatibility for gateways that drop the R3 flag.
++            # Stable assignment preserves continuation/session affinity.
++            urls = sorted({
++                worker["url"].rstrip("/")
++                for worker in workers
++                if worker.get("worker_type", "regular") == "regular"
++            })
++            if len(urls) != len(workers) or not urls:
++                raise RuntimeError("R3 direct dispatch requires regular, unique workers")
++            index = (
++                uuid.uuid5(uuid.NAMESPACE_URL, sample.session_id).int
++                if sample.session_id else sample.index
++            )
++            url = f"{urls[index % len(urls)]}/generate"
+
+     assert (
+         sample.status == Sample.Status.PENDING or sample.status == Sample.Status.ABORTED
+@@ -241,6 +266,9 @@ async def generate(args: Namespace, sample: Sample, sampling_params: dict[str, A
+     else:
+         new_response_tokens, new_response_log_probs = [], []
+
++    if args.use_rollout_routing_replay and output["meta_info"].get("routed_experts") is None:
++        raise RuntimeError(f"R3 response from {url} is missing routed_experts for sample {sample.index}")
++
+     sample.append_response_tokens(
+         args,
+         tokens=new_response_tokens,
+diff --git a/slime/backends/megatron_utils/data.py b/slime/backends/megatron_utils/data.py
+index 6aa025c7a6bab2dadcd73a8128eb9d4e31675f7e..74d0f780d0f683681ad087b2e00a5efd44b42f20 100644
+--- a/slime/backends/megatron_utils/data.py
++++ b/slime/backends/megatron_utils/data.py
+@@ -107,7 +107,8 @@ def get_batch(
+
+         padded_lengths = cu_seqlens_padded[1:] - cu_seqlens_padded[:-1]
+         max_seqlen = padded_lengths.max().item()
+-        packed_seq_params = PackedSeqParams(
++        packed_seq_params = PackedSeqParamsWithCPUOffsets(
++            cu_seqlens_q_cpu=tuple(cu_seqlens_padded.tolist()),
+             cu_seqlens_q=cu_seqlens_padded,
+             cu_seqlens_kv=cu_seqlens_padded,
+             cu_seqlens_q_padded=cu_seqlens_padded,
+diff --git a/slime/backends/megatron_utils/actor.py b/slime/backends/megatron_utils/actor.py
+index 623b3312a1052bc037f14562d1e668ae6c811613..0b93079889465ce5e43ed66356e3061af1ae3281 100644
+--- a/slime/backends/megatron_utils/actor.py
++++ b/slime/backends/megatron_utils/actor.py
+@@ -127,6 +127,7 @@ class MegatronTrainRayActor(TrainRayActor):
+
+         self.weights_backuper = TensorBackuper(
+             source_getter=lambda: named_params_and_buffers(self.args, self.model),
++            pin_memory=getattr(args, "pin_cpu_params", True),
+         )
+         self._active_model_tag: str | None = "actor"
+         self.weights_backuper.backup("actor")
+diff --git a/slime/utils/tensor_backper.py b/slime/utils/tensor_backper.py
+index 3b0c3a64bf8fd0d125ff20d48fe7711c804c69d4..b974f40328414b269448b2b7f16dad00b6d99ba0 100644
+--- a/slime/utils/tensor_backper.py
++++ b/slime/utils/tensor_backper.py
+@@ -9,8 +9,9 @@ _SourceGetter = Callable[[], Iterable[tuple[str, torch.Tensor]]]
+
+
+ class TensorBackuper:
+-    def __init__(self, source_getter: _SourceGetter):
++    def __init__(self, source_getter: _SourceGetter, *, pin_memory: bool = True):
+         self._source_getter = source_getter
++        self._pin_memory = pin_memory
+         self._backups: dict[str, dict[str, torch.Tensor]] = defaultdict(dict)
+
+     @property
+@@ -25,8 +26,8 @@ class TensorBackuper:
+         backup_dict = self._backups[tag]
+         for name, param in self._source_getter():
+             if name not in backup_dict:
+-                backup_dict[name] = torch.empty_like(param, device=torch.device("cpu"), pin_memory=True)
+-            backup_dict[name].copy_(param.detach(), non_blocking=True)
++                backup_dict[name] = torch.empty_like(param, device="cpu", pin_memory=self._pin_memory)
++            backup_dict[name].copy_(param.detach(), non_blocking=self._pin_memory)
+         accelerator.synchronize()
+
+     @torch.no_grad()
+@@ -34,5 +35,5 @@ class TensorBackuper:
+         backup_dict = self._backups[tag]
+         for name, param in self._source_getter():
+             assert name in backup_dict
+-            param.copy_(backup_dict[name], non_blocking=True)
++            param.copy_(backup_dict[name], non_blocking=self._pin_memory)
+         accelerator.synchronize()
+diff --git a/slime/utils/health_monitor.py b/slime/utils/health_monitor.py
+index 3e4af2d77dbf1e0b060c1caf70d4596963ccba1d..97bd3ac8a7890fd5791c4f024f1e60d68235b766 100644
+--- a/slime/utils/health_monitor.py
++++ b/slime/utils/health_monitor.py
+@@ -1,5 +1,6 @@
+ import logging
+ import threading
++import time
+
+ import ray
+ import requests
+@@ -30,7 +31,8 @@ class RolloutHealthMonitor:
+         self._check_interval = args.rollout_health_check_interval
+         self._check_timeout = args.rollout_health_check_timeout
+         self._check_first_wait = args.rollout_health_check_first_wait
+-        self._need_first_wait = True  # Need to wait after each resume
++        self._schedule = threading.Condition()
++        self._next_check_at = None
+         self._check_lock = threading.Lock()
+
+     def start(self) -> bool:
+@@ -49,7 +51,7 @@ class RolloutHealthMonitor:
+         logger.info("Starting RolloutHealthMonitor...")
+         self._stop_event.clear()
+         self._pause_event.set()
+-        self._need_first_wait = True
++        self._next_check_at = None
+         self._thread = threading.Thread(
+             target=self._health_monitor_loop,
+             name="RolloutHealthMonitor",
+@@ -65,7 +67,9 @@ class RolloutHealthMonitor:
+             return
+
+         logger.info("Stopping RolloutHealthMonitor...")
+-        self._stop_event.set()
++        with self._schedule:
++            self._stop_event.set()
++            self._schedule.notify_all()
+         if timeout is None:
+             timeout = self._check_timeout + 5
+         self._thread.join(timeout=timeout)
+@@ -79,7 +83,10 @@ class RolloutHealthMonitor:
+     def pause(self, *, timeout=None) -> None:
+         """Pause health checking. Called when engines are offloaded."""
+         logger.info("Pausing health monitor...")
+-        self._pause_event.set()
++        with self._schedule:
++            self._pause_event.set()
++            self._next_check_at = None
++            self._schedule.notify_all()
+         # Finish an in-flight check before weights or memory ownership change.
+         if not self._check_lock.acquire(timeout=self._check_timeout if timeout is None else timeout):
+             raise TimeoutError("Health check did not finish before pause deadline")
+@@ -88,53 +95,48 @@ class RolloutHealthMonitor:
+     def resume(self) -> None:
+         """Resume health checking. Called when engines are onloaded."""
+         logger.info("Resuming health monitor...")
+-        self._need_first_wait = True  # Need to wait after each resume
+-        self._pause_event.clear()
++        with self._schedule:
++            self._pause_event.clear()
++            self._next_check_at = time.monotonic() + self._check_first_wait
++            self._schedule.notify_all()
+
+     def _health_monitor_loop(self) -> None:
+         while not self._stop_event.is_set():
+-            # Wait while paused
+-            while self._pause_event.is_set() and not self._stop_event.is_set():
+-                self._stop_event.wait(timeout=0.5)
+-
+-            if self._stop_event.is_set():
+-                break
+-
+-            # Do first wait after each resume (for large MoE models to be ready)
+-            if self._need_first_wait:
+-                logger.info(f"Health monitor doing first wait after resume: {self._check_first_wait}s")
+-                if self._stop_event.wait(self._check_first_wait):
+-                    logger.info("Health monitor stopped during first wait.")
+-                    break
+-                if self._pause_event.is_set():
+-                    # Got paused during first wait, skip this round and wait again next resume
+-                    logger.info("Health monitor paused during first wait, will wait again next resume.")
++            with self._schedule:
++                if self._stop_event.is_set():
++                    return
++                deadline = self._next_check_at
++                if deadline is None:
++                    self._schedule.wait()
++                    continue
++                remaining = deadline - time.monotonic()
++                if remaining > 0:
++                    self._schedule.wait(remaining)
+                     continue
+-                self._need_first_wait = False
+-
+-            # Run health checks
+-            if not self._pause_event.is_set() and not self._stop_event.is_set():
+-                try:
+-                    self._run_health_checks()
+-                except requests.RequestException:
+-                    logger.exception("Failed to unregister an unhealthy worker; retaining it for the next check")
+
+-            # Wait for next check interval
+-            if self._stop_event.wait(self._check_interval):
+-                break
++            try:
++                self._run_health_checks(scheduled_at=deadline)
++            except requests.RequestException:
++                logger.exception("Failed to unregister an unhealthy worker; retaining it for the next check")
++            finally:
++                with self._schedule:
++                    if self._next_check_at == deadline:
++                        self._next_check_at = time.monotonic() + self._check_interval
+
+     def check_once(self) -> None:
+         """Check at the rollout boundary, regardless of interval or warmup grace."""
+         self._run_health_checks(force=True)
+
+-    def _run_health_checks(self, *, force=False) -> None:
++    def _run_health_checks(self, *, force=False, scheduled_at=None) -> None:
+         # The background thread and rollout-completion RPC share this lock, so
+         # they cannot retire the same engine while another check uses its handle.
+         with self._check_lock:
+             if self._stop_event.is_set():
+                 return
+-            if not force and self._pause_event.is_set():
+-                return
++            if not force:
++                with self._schedule:
++                    if self._pause_event.is_set() or (scheduled_at is not None and scheduled_at != self._next_check_at):
++                        return
+             checks = {
+                 engine.health_generate.remote(timeout=self._check_timeout): rollout_engine_id
+                 for rollout_engine_id, engine in enumerate(self._server_group.engines)
+diff --git a/slime/backends/sglang_utils/engine_group.py b/slime/backends/sglang_utils/engine_group.py
+index 36a7858fdd2683517375c3767f86e0f699cbd0ae..1b0c2021e5821cd512e05a9406b8a51ba2913f60 100644
+--- a/slime/backends/sglang_utils/engine_group.py
++++ b/slime/backends/sglang_utils/engine_group.py
+@@ -3,6 +3,7 @@
+ import dataclasses
+ import logging
+ import os
++import uuid
+ from typing import Any
+
+ import ray
+@@ -275,7 +276,12 @@ class ServerGroup:
+         """
+         if not self.needs_offload:
+             return []
+-        return [engine.release_memory_occupation.remote() for engine in self.engines if engine is not None]
++        request_id = uuid.uuid4().hex
++        return [
++            engine.release_memory_occupation.options(max_task_retries=3).remote(request_id=request_id)
++            for engine in self.engines
++            if engine is not None
++        ]
+
+     def onload(self, tags: list[str] | None = None):
+         """Fire resume_memory_occupation on all engines (non-blocking).
+diff --git a/slime/backends/sglang_utils/sglang_engine.py b/slime/backends/sglang_utils/sglang_engine.py
+index 32a5ba9561d119cf071960f8a5e708983e195f84..c325f70f76efa805ebafe78d132f447dda0cd859 100644
+--- a/slime/backends/sglang_utils/sglang_engine.py
++++ b/slime/backends/sglang_utils/sglang_engine.py
+@@ -146,6 +146,8 @@ class SGLangEngine(RayActor):
+         self.sglang_overrides = sglang_overrides or {}
+         self.num_gpus_per_engine = num_gpus_per_engine
+         self._weight_update_groups = set()
++        self._last_release_id = None
++        self._last_release_result = None
+
+     def init(
+         self,
+@@ -379,9 +381,15 @@ class SGLangEngine(RayActor):
+         response.raise_for_status()
+         return response.json()["weight_version"]
+
+-    def release_memory_occupation(self):
++    def release_memory_occupation(self, request_id: str | None = None):
++        # A lost Ray reply can replay an already completed release on the same engine.
++        if request_id is not None and request_id == self._last_release_id:
++            return self._last_release_result
+         self.flush_cache()
+-        return self._make_request("release_memory_occupation")
++        result = self._make_request("release_memory_occupation")
++        self._last_release_id = request_id
++        self._last_release_result = result
++        return result
+
+     def resume_memory_occupation(self, tags: list[str] = None):
+         """
