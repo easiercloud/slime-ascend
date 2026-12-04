@@ -13,10 +13,16 @@
   },
   "turbo": {
     "base_commit": "262f5ba4ae266d62b01c7e8a2e2bc46d46d1a0c3",
-    "reference_commit": "20409188e34fd44a5bd1d2908d00333525f4fb54",
+    "reference_commit": "c603902a82ca0e25db9b81befb8ce25c8908e2a0",
     "patch": "patches/third_party/fsdp-turbo/0001-backport-torch-accelerator-npu-delegation.patch",
     "patch_sha256": "f3be7c40b138e09ebedb09d12ee06e4a21046860da44080297bec461b50cef31",
-    "device_sha256": "31a15a15e01a0cbbff7b18acc2a32b16f0d3ddf49195871f274d069c908b7ba3"
+    "device_sha256": "31a15a15e01a0cbbff7b18acc2a32b16f0d3ddf49195871f274d069c908b7ba3",
+    "gradient_patch": "patches/third_party/fsdp-turbo/0002-handle-native-fsdp2-strided-shards-in-gradient-norm.patch",
+    "gradient_patch_sha256": "a6507ba517345fdb65a3da482b24d1f2167fb78d53ea10a887e637e793f5d188",
+    "clip_grads_sha256": "4f57f330f4fe389638589e68e1bc094d6af298270999047dbb1cc589b7f3b909",
+    "expert_precision_patch": "patches/third_party/fsdp-turbo/0003-use-configured-fsdp-mixed-precision-for-experts.patch",
+    "expert_precision_patch_sha256": "909942a965a7a4edf68894e10c0d3d7574f9e8b29e23aa9c0be96ae3c805496d",
+    "expert_fully_shard_sha256": "d88090e7519efe78c6919baa982b820ad43c0766baef54e60b685aa99beba66f"
   },
   "note": "Core training pins are from Dockerfile.a2.ubuntu22.04.cann910.latest. This is not a rebuild or validation of its Megatron/SGLang inference stack. No legacy Docker helper is used."
 }

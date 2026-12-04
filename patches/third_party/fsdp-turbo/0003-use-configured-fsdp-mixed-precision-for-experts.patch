@@ -1,0 +1,55 @@
+From c603902a82ca0e25db9b81befb8ce25c8908e2a0 Mon Sep 17 00:00:00 2001
+From: yiweiyun <1223702268@qq.com>
+Date: Fri, 4 Dec 2026 18:51:28 +0800
+Subject: [PATCH] fix(ep): reuse configured FSDP mixed precision for experts
+
+Expert FSDP always constructs a BF16 parameter/FP32 reduction policy,
+even when the caller explicitly selects FP32 computation. Reuse the
+existing dense FSDP policy builder so expert parameters honor the same
+param_dtype, reduce_dtype, output_dtype and cast_forward_inputs fields.
+
+Validation: actual expert_fully_shard_modules on PyTorch 2.10 CPU/Gloo,
+four ranks in a 2x2 HSDP expert mesh. Explicit FP32 and BF16 computation,
+and BF16 computation with FP32 output, each pass two clipped SGD updates
+against independent per-rank-compute/global-gradient FP32 master oracles.
+Maximum gradient error is 1.49e-8, norm error 5.22e-8 and update error
+1.17e-10. The unchanged source is retained as a negative control: an
+explicit FP32 request still computes expert inputs/weights in BF16.
+No NPU or production MoE dispatcher validation is claimed.
+
+Base-commit: 2d11d2131a635ee18d9a625a0b17873e4679c302
+---
+ .../expert_parallel/expert_fully_shard_parallel.py            | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/fsdp_turbo/distributed/expert_parallel/expert_fully_shard_parallel.py b/fsdp_turbo/distributed/expert_parallel/expert_fully_shard_parallel.py
+index 4f0be31..bf62379 100644
+--- a/fsdp_turbo/distributed/expert_parallel/expert_fully_shard_parallel.py
++++ b/fsdp_turbo/distributed/expert_parallel/expert_fully_shard_parallel.py
+@@ -1,13 +1,13 @@
+ import logging
+ 
+ import torch
+-from torch.distributed.fsdp import MixedPrecisionPolicy
+ from torch.distributed.tensor import Shard
+ 
+ from fsdp_turbo.distributed.fully_shard_parallel.fully_shard_parallel import (
+     get_fsdp_hook_modules,
+     find_hook_module,
+     get_offload_policy,
++    get_mixprecision_policy,
+ )
+ from fsdp_turbo.fsdp_turbo_config import EPPlanConfig, FSDPPlanConfig
+ from fsdp_turbo.distributed.fine_grained_fully_shard import get_fsdp_strategy
+@@ -37,7 +37,7 @@ def expert_fully_shard_modules(
+ 
+     config = {
+         'mesh': efsdp_mesh,
+-        'mp_policy': MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32),
++        'mp_policy': get_mixprecision_policy(fsdp_plan),
+         'offload_policy': offload_policy,
+         'shard_placement_fn': shard_placement_fn,
+     }
+-- 
+2.39.5 (Apple Git-154)
+

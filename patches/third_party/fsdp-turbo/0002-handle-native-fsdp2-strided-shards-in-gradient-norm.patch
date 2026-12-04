@@ -1,0 +1,52 @@
+From 2d11d2131a635ee18d9a625a0b17873e4679c302 Mon Sep 17 00:00:00 2001
+From: yiweiyun <1223702268@qq.com>
+Date: Fri, 4 Dec 2026 18:38:53 +0800
+Subject: [PATCH] fix(grad): include native FSDP2 strided shards in gradient
+ norms
+
+PyTorch 2.10 composes native FSDP2 and column-wise tensor parallelism
+with _StridedShard placements. These placements are not subclasses of
+Shard, so the existing placement check omits their FSDP process group.
+The resulting global gradient norm is too small and can differ between
+FSDP ranks, yielding inconsistent gradient clipping.
+
+Recognize _StridedShard alongside Shard when collecting shard groups.
+Keep Turbo's existing norm aggregation and clipping formulas unchanged.
+
+Validation: PyTorch 2.10 CPU/Gloo, four ranks with FSDP2 x TP2 and
+sequence-parallel LayerNorm, two clipped SGD updates against an
+unsharded FP32 global-batch oracle. Full-gradient maximum absolute
+error was 1.49e-8, norm error 5.09e-8, and clipped-update error 7.28e-12.
+The original source fails the same norm check: 0.466236/0.470929 across
+rank pairs versus the reference 0.505929. No NPU validation is claimed.
+
+Base-commit: 20409188e34fd44a5bd1d2908d00333525f4fb54
+---
+ fsdp_turbo/training/clip_grads.py | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/fsdp_turbo/training/clip_grads.py b/fsdp_turbo/training/clip_grads.py
+index 785a0eb..cc9b7f2 100644
+--- a/fsdp_turbo/training/clip_grads.py
++++ b/fsdp_turbo/training/clip_grads.py
+@@ -21,7 +21,7 @@ from torch import inf
+ 
+ try:
+     from torch.distributed._tensor import DTensor
+-    from torch.distributed.tensor.placement_types import Shard
++    from torch.distributed.tensor.placement_types import Shard, _StridedShard
+ 
+     _HAS_DTENSOR = True
+ except ImportError:
+@@ -65,7 +65,7 @@ def _get_shard_groups_if_dtensor(
+     # requires an all-reduce for norm sync.
+     groups = []
+     for dim_idx, placement in enumerate(tensor.placements):
+-        if isinstance(placement, Shard):
++        if isinstance(placement, (Shard, _StridedShard)):
+             groups.append(mesh.get_group(dim_idx))
+     return groups
+ 
+-- 
+2.39.5 (Apple Git-154)
+

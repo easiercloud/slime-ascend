@@ -1,4 +1,4 @@
-"""Check the Slime core training pins and the small Turbo source backport."""
+"""Check the Slime core training pins and the small Turbo source compatibility patches."""
 
 import hashlib
 import importlib.metadata
@@ -36,6 +36,14 @@ def main():
         actual["turbo_device_sha256"] = hashlib.sha256((source / "utils/device.py").read_bytes()).hexdigest()
         if actual["turbo_device_sha256"] != lock["turbo"]["device_sha256"]:
             errors.append("Turbo accelerator source does not match the upstream backport")
+        actual["turbo_clip_grads_sha256"] = hashlib.sha256((source / "training/clip_grads.py").read_bytes()).hexdigest()
+        if actual["turbo_clip_grads_sha256"] != lock["turbo"]["clip_grads_sha256"]:
+            errors.append("Turbo gradient source does not match the strided-shard compatibility patch")
+        actual["turbo_expert_fully_shard_sha256"] = hashlib.sha256(
+            (source / "distributed/expert_parallel/expert_fully_shard_parallel.py").read_bytes()
+        ).hexdigest()
+        if actual["turbo_expert_fully_shard_sha256"] != lock["turbo"]["expert_fully_shard_sha256"]:
+            errors.append("Turbo expert source does not match the configured mixed-precision compatibility patch")
         revision = subprocess.run(
             ["git", "-C", str(source.parent), "rev-parse", "HEAD"],
             capture_output=True,
@@ -61,9 +69,16 @@ def main():
             revision.returncode
             or ancestry.returncode
             or changed.returncode
-            or changed.stdout.splitlines() != ["fsdp_turbo/utils/device.py"]
+            or changed.stdout.splitlines()
+            != [
+                "fsdp_turbo/distributed/expert_parallel/expert_fully_shard_parallel.py",
+                "fsdp_turbo/training/clip_grads.py",
+                "fsdp_turbo/utils/device.py",
+            ]
         ):
-            errors.append("Turbo checkout must match the pinned base plus the accelerator backport")
+            errors.append(
+                "Turbo checkout must match the pinned base plus the accelerator and gradient compatibility patches"
+            )
     print(json.dumps({"actual": actual, "errors": errors, "runtime_match": not errors}, indent=2))
     return bool(errors)
 

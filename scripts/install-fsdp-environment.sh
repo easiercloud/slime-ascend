@@ -10,11 +10,11 @@ provider=$(realpath "$1")
 venv=$(realpath -m "$2")
 revision=262f5ba4ae266d62b01c7e8a2e2bc46d46d1a0c3
 git -C "$provider" merge-base --is-ancestor "$revision" HEAD || {
-  echo "Use FSDPTurbo $revision with the Slime A2 accelerator backport" >&2
+  echo "Use FSDPTurbo $revision with the Slime A2 accelerator and gradient compatibility patches" >&2
   exit 1
 }
-[[ $(git -C "$provider" diff --name-only "$revision" HEAD) == "fsdp_turbo/utils/device.py" ]] || {
-  echo "Apply the accelerator backport in patches/third_party/fsdp-turbo before installation" >&2
+[[ $(git -C "$provider" diff --name-only "$revision" HEAD) == $'fsdp_turbo/distributed/expert_parallel/expert_fully_shard_parallel.py\nfsdp_turbo/training/clip_grads.py\nfsdp_turbo/utils/device.py' ]] || {
+  echo "Apply all compatibility patches in patches/third_party/fsdp-turbo before installation" >&2
   exit 1
 }
 [[ -z $(git -C "$provider" status --porcelain) ]] || { echo "FSDPTurbo checkout must be clean" >&2; exit 1; }

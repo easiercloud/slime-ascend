@@ -347,3 +347,33 @@ summary = "Remove FSDP adaptation acceptance tools, test-only actor hooks and CL
 issue = "local:fsdpturbo-production-cleanup"
 base_commit = "18868a79b0b083a093798a94ed0f8cb4f71b9c14"
 sha256 = "9a16bde26832cf137a28d5fbfcc8d92a330c041775a2d0897a62cf575174280f"
+
+[[patches]]
+id = "fsdp-turbo:strided-shard-grad-norm"
+category = "third_party"
+target = "fsdp-turbo"
+file = "fsdp-turbo/0002-handle-native-fsdp2-strided-shards-in-gradient-norm.patch"
+summary = "Recognize native FSDP2 strided shards in Turbo gradient norms"
+issue = "local:fsdpturbo-parallel"
+base_commit = "262f5ba4ae266d62b01c7e8a2e2bc46d46d1a0c3"
+sha256 = "a6507ba517345fdb65a3da482b24d1f2167fb78d53ea10a887e637e793f5d188"
+
+[[patches]]
+id = "fsdp-turbo:expert-mixed-precision"
+category = "third_party"
+target = "fsdp-turbo"
+file = "fsdp-turbo/0003-use-configured-fsdp-mixed-precision-for-experts.patch"
+summary = "Reuse configured mixed precision for expert FSDP"
+issue = "local:fsdpturbo-parallel"
+base_commit = "262f5ba4ae266d62b01c7e8a2e2bc46d46d1a0c3"
+sha256 = "909942a965a7a4edf68894e10c0d3d7574f9e8b29e23aa9c0be96ae3c805496d"
+
+[[patches]]
+id = "slime:features:fsdpturbo-parallel"
+category = "features"
+target = "slime"
+file = "fsdpturbo-parallel.patch"
+summary = "Adapt Turbo DP/FSDP/HSDP, TP/SP, EP and CP plans and multiple training nodes"
+issue = "local:fsdpturbo-parallel"
+base_commit = "18868a79b0b083a093798a94ed0f8cb4f71b9c14"
+sha256 = "6187e43b2d2e1f231998b944a058885c97c1bb91c775a5baf92291abcd850222"

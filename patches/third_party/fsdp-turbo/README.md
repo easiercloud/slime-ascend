@@ -39,3 +39,23 @@ SHA-256:
 - Patch: `f3be7c40b138e09ebedb09d12ee06e4a21046860da44080297bec461b50cef31`
 - Patched `device.py`: `31a15a15e01a0cbbff7b18acc2a32b16f0d3ddf49195871f274d069c908b7ba3`
 - Full-index Git diff of `device.py`: `c7fd908a224041f0849ce71f73684244abad54c2a62d23db846c7b07798370c5`
+
+## Native FSDP2 parallel compatibility
+
+Apply the numbered patches in order. In addition to the accelerator backport:
+
+- `0002-handle-native-fsdp2-strided-shards-in-gradient-norm.patch` recognizes
+  PyTorch 2.10 `_StridedShard` placements when Turbo computes the gradient norm.
+  Native FSDP2 composed with TP can produce this placement; omitting its mesh
+  axis undercounts the norm and can give ranks different clipping factors.
+- `0003-use-configured-fsdp-mixed-precision-for-experts.patch` makes expert
+  FSDP reuse Turbo's existing `get_mixprecision_policy(fsdp_plan)` helper.
+  This preserves the default BF16/FP32 policy and honors an explicit FP32 plan,
+  `output_dtype`, and `cast_forward_inputs` for experts as well as dense layers.
+
+The combined reference is `c603902a82ca0e25db9b81befb8ce25c8908e2a0`.
+Exact patch and source hashes are recorded in `scripts/fsdp2/pinned-runtime.json`.
+The two parallel fixes change four source lines in total. CPU four-rank
+reference checks cover two clipped updates with native FSDP2 + TP/SP, expert
+FP32/BF16 policies, and EP/CP loss scaling. These checks and their harnesses
+remain outside the production patch series.

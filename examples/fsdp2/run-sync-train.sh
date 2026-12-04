@@ -3,9 +3,11 @@ set -euo pipefail
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 FSDP_PYTHON=${FSDP_PYTHON:-$(command -v "${BASE_PYTHON:-python}")}
 train_devices=${FSDP_TRAIN_DEVICES:-2}
+train_nodes=${FSDP_TRAIN_NODES:-1}
 rollout_devices=${FSDP_ROLLOUT_DEVICES:-2}
 engine_devices=${FSDP_DEVICES_PER_ENGINE:-$rollout_devices}
 total_devices=$((train_devices + rollout_devices))
+devices_per_node=${FSDP_DEVICES_PER_NODE:-$total_devices}
 model_args=()
 if [[ -n "${FSDP_MODEL_CONFIG:-}" ]]; then
   model_args+=(--fsdp-random-init --fsdp-model-config "$FSDP_MODEL_CONFIG")
@@ -16,7 +18,7 @@ else
 fi
 export SLIME_SOURCE_DIR=${SLIME_SOURCE_DIR:-$repo_root/slime}
 export PYTHONPATH="$SLIME_SOURCE_DIR${PYTHONPATH:+:$PYTHONPATH}"
-export ASCEND_RT_VISIBLE_DEVICES=${ASCEND_RT_VISIBLE_DEVICES:-$(seq -s , 0 "$((total_devices - 1))")}
+export ASCEND_RT_VISIBLE_DEVICES=${ASCEND_RT_VISIBLE_DEVICES:-$(seq -s , 0 "$((devices_per_node - 1))")}
 export RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES=1
 export SLIME_MIN_PORT=${SLIME_MIN_PORT:-30000}
 export HCCL_HOST_SOCKET_PORT_RANGE=${HCCL_HOST_SOCKET_PORT_RANGE:-60400-60499}
@@ -33,13 +35,14 @@ output=$(cd "$output" && pwd)
 : "${FSDP_PROMPT_DATA:?Set the local prompt dataset path}"
 resume_args=()
 if [[ -n "${FSDP_LOAD_DIR:-}" ]]; then resume_args+=(--load "$FSDP_LOAD_DIR"); fi
+if [[ -n "${FSDP_CONFIG:-}" ]]; then model_args+=(--fsdp-config "$FSDP_CONFIG"); fi
 set +e
 timeout --signal=TERM --kill-after=20s "${FSDP_ONLINE_TIMEOUT_SECONDS:-2400}s" \
   "${BASE_PYTHON:-python}" "$SLIME_SOURCE_DIR/train.py" \
   --train-backend fsdp --fsdp-provider fsdpturbo --fsdp-sync-train \
   --fsdp-python-executable "$FSDP_PYTHON" \
   "${model_args[@]}" \
-  --actor-num-nodes 1 --actor-num-gpus-per-node "$train_devices" --num-gpus-per-node "$total_devices" \
+  --actor-num-nodes "$train_nodes" --actor-num-gpus-per-node "$train_devices" --num-gpus-per-node "$devices_per_node" \
   --rollout-num-gpus "$rollout_devices" --rollout-num-gpus-per-engine "$engine_devices" \
   --advantage-estimator "${FSDP_ADVANTAGE_ESTIMATOR:-grpo}" \
   --rollout-batch-size "${FSDP_ROLLOUT_BATCH_SIZE:-2}" --n-samples-per-prompt "${FSDP_SAMPLES_PER_PROMPT:-4}" \

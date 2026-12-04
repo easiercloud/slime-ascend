@@ -1,0 +1,563 @@
+From aff3baec55e29416570f2958b0d4f1f99ea805d7 Mon Sep 17 00:00:00 2001
+From: yiweiyun <1223702268@qq.com>
+Date: Fri, 4 Dec 2026 19:08:18 +0800
+Subject: [PATCH] feat(fsdp): adapt Turbo parallel plans and multinode training
+
+Load an optional Turbo YAML while retaining the existing pure-FSDP default.
+Partition rollout samples by independent data ranks; adapt TP/SP output
+layouts and CP causal positions and response log-probabilities at the
+Slime training boundary. Keep the existing actor, provider, policy loss,
+optimizer factory and publication responsibilities.
+
+Allow multiple actor nodes and record effective plans in training
+checkpoints. Require Native FSDP2 and full-causal attention for CP; keep
+CPU offload outside this adapter.
+
+Signed-off-by: yiweiyun <1223702268@qq.com>
+---
+ slime/backends/fsdp_utils/actor.py      |   9 +-
+ slime/backends/fsdp_utils/arguments.py  |  10 +-
+ slime/backends/fsdp_utils/checkpoint.py |  13 ++
+ slime/backends/fsdp_utils/loss.py       |  58 ++++++++-
+ slime/backends/fsdp_utils/model.py      |  55 ++++++---
+ slime/backends/fsdp_utils/parallel.py   | 154 ++++++++++++++++++++++++
+ slime/backends/fsdp_utils/trainer.py    |  48 ++++++--
+ 7 files changed, 307 insertions(+), 40 deletions(-)
+ create mode 100644 slime/backends/fsdp_utils/parallel.py
+
+diff --git a/slime/backends/fsdp_utils/actor.py b/slime/backends/fsdp_utils/actor.py
+index 2257ca27114c4b00a29e1a1fe46e80a084341135..64a3ab26378c65c9803d4d400bdf51ba5a952c7c 100644
+--- a/slime/backends/fsdp_utils/actor.py
++++ b/slime/backends/fsdp_utils/actor.py
+@@ -1,13 +1,13 @@
+ """FSDP training actor lifecycle, checkpointing and weight publication."""
+ 
+ 
+-import torch
+ import torch.distributed as dist
+ 
+ from slime.ray.train_actor import TrainRayActor
+-from slime.utils import accelerator
+ from slime.utils.distributed_utils import set_gloo_group
+ 
++from .parallel import ParallelContext, load_turbo_config
++
+ 
+ class FSDPTrainRayActor(TrainRayActor):
+     """Own one training rank and its communication groups."""
+@@ -18,9 +18,10 @@ class FSDPTrainRayActor(TrainRayActor):
+         # Establish rendezvous before provider imports can trigger slow JIT builds.
+         super().init(args, role, with_ref, with_opd_teacher)
+         self.trainer = None
++        self.parallel = ParallelContext(load_turbo_config(args, self._world_size), self._rank, self._world_size)
+         self.weight_version = getattr(args, "update_weight_start_version", 0)
+         self.train_parallel_config = {
+-            "dp_size": self._world_size, "cp_size": 1, "vpp_size": 1,
++            "dp_size": self.parallel.data_size, "cp_size": 1, "vpp_size": 1,
+             "microbatch_group_size_per_vp_stage": 1,
+         }
+         if getattr(args, "fsdp_checkpoint_load", None):
+@@ -47,7 +48,7 @@ class FSDPTrainRayActor(TrainRayActor):
+ 
+         if external_data is not None:
+             raise ValueError("FSDP training does not support critic or teacher data")
+-        data = process_rollout_data(rollout_data_ref, self._rank, self._world_size)
++        data = process_rollout_data(rollout_data_ref, self.parallel.data_rank, self.parallel.data_size)
+         if self.trainer is None:
+             self.trainer = FSDPTrainer(self.args)
+         return self.trainer.train_batch(rollout_id, data)
+diff --git a/slime/backends/fsdp_utils/arguments.py b/slime/backends/fsdp_utils/arguments.py
+index 470325fb923c0f74b4ea9da792ba7b8c4426f91c..7f2fadeabb63cc226d5432f057526a01ad47e7d5 100644
+--- a/slime/backends/fsdp_utils/arguments.py
++++ b/slime/backends/fsdp_utils/arguments.py
+@@ -28,8 +28,12 @@ def validate_fsdp_args(args):
+     executable = Path(args.fsdp_python_executable)
+     if not executable.is_absolute() or not executable.is_file() or not os.access(executable, os.X_OK):
+         raise ValueError("--fsdp-python-executable must name an absolute, executable Python path")
+-    if args.actor_num_nodes != 1 or args.actor_num_gpus_per_node < 1:
+-        raise ValueError("FSDP training currently requires one node and at least one training device")
++    if args.actor_num_nodes < 1 or args.actor_num_gpus_per_node < 1:
++        raise ValueError("FSDP training requires positive node and per-node device counts")
++    if args.fsdp_config is not None:
++        args.fsdp_config = args.fsdp_config.expanduser().resolve()
++        if not args.fsdp_config.is_file():
++            raise ValueError("--fsdp-config must name a FSDPTurbo YAML configuration")
+     if args.num_gpus_per_node < args.actor_num_gpus_per_node:
+         raise ValueError("--num-gpus-per-node must cover the training devices")
+     if args.distributed_timeout_minutes <= 0:
+@@ -131,6 +135,8 @@ def add_fsdp_arguments(parser):
+                         help="Local HF model JSON or its directory for random initialization")
+     parser.add_argument("--fsdp-model-provider", help="Import path of a custom FSDP model provider")
+     parser.add_argument("--fsdp-wrap-modules", nargs="+", help="FSDPTurbo module paths to shard separately")
++    parser.add_argument("--fsdp-config", type=Path,
++                        help="FSDPTurbo YAML for distributed, module and memory plans")
+     parser.add_argument("--fsdp-sync-train", action="store_true",
+                         help="Run synchronous policy training with joint trainer/data checkpoints")
+     parser.add_argument("--fsdp-optimizer-type", default="AdamW",
+diff --git a/slime/backends/fsdp_utils/checkpoint.py b/slime/backends/fsdp_utils/checkpoint.py
+index fe97dbd7a7c99c20ff70e5e47bbd0e56dd4ba40a..b11f9b8e3e89ed60078aee76234dc3c4f8107252 100644
+--- a/slime/backends/fsdp_utils/checkpoint.py
++++ b/slime/backends/fsdp_utils/checkpoint.py
+@@ -19,6 +19,7 @@ from slime.utils.distributed_utils import get_gloo_group
+ 
+ from .model import reshard_model
+ from .optimizer import optimizer_config, optimizer_signature
++from .parallel import config_signature
+ 
+ FORMAT = "slime-fsdpturbo-training-v1"
+ POLICY_FIELDS = ("lr", "fsdp_adam_beta1", "fsdp_adam_beta2", "fsdp_adam_eps",
+@@ -72,6 +73,12 @@ def signature(trainer):
+             "model_config": config, "policy": {key: getattr(trainer.args, key) for key in POLICY_FIELDS},
+             "scheduler": "constant", "master_dtype": "float32", "compute_dtype": "bfloat16",
+             "runtime": {name: importlib.metadata.version(name) for name in ("torch", "torch-npu", "transformers")}}
++    if getattr(trainer.args, "fsdp_config", None):
++        value["parallelism"] = config_signature(trainer.turbo.config)
++        value["compute_dtype"] = trainer.turbo.config.distributed.fsdp_plan.param_dtype
++    if getattr(trainer.args, "actor_num_nodes", 1) > 1:
++        value["nodes"] = trainer.args.actor_num_nodes
++        value["devices_per_node"] = trainer.args.actor_num_gpus_per_node
+     # Keep the previous default GRPO signature readable. Other objectives or
+     # explicit wrapping layouts change the restart contract.
+     if getattr(trainer.args, "advantage_estimator", "grpo") != "grpo":
+@@ -160,6 +167,7 @@ def save(trainer, directory, rollout_id, weight_version):
+         return tempfile.mkdtemp(prefix=f".{destination.name}-", dir=destination.parent)
+ 
+     temporary = Path(root_action(prepare))
++    collective_action(lambda: _require_shared_directory(temporary))
+     rng = collective_action(capture_rng)
+     # Failed saves intentionally retain a hidden diagnostic directory; no commit
+     # marker or latest pointer is published and it cannot be used for restoration.
+@@ -193,6 +201,11 @@ def save(trainer, directory, rollout_id, weight_version):
+     return report
+ 
+ 
++def _require_shared_directory(path):
++    if not path.is_dir():
++        raise ValueError("FSDP checkpoint directory must be shared at the same path on every training node")
++
++
+ def load(trainer, directory):
+     # Hash validation happens on rank zero before any DCP model collectives.
+     metadata = root_action(lambda: validate_manifest(directory, signature(trainer)))
+diff --git a/slime/backends/fsdp_utils/loss.py b/slime/backends/fsdp_utils/loss.py
+index f65b8e9c07bc945e3895b848251c592b31195747..22290865a1a9925d06c688de223ef393509cdb9e 100644
+--- a/slime/backends/fsdp_utils/loss.py
++++ b/slime/backends/fsdp_utils/loss.py
+@@ -3,6 +3,7 @@
+ import math
+ 
+ import torch
++import torch.distributed as dist
+ import torch.nn.functional as F
+ 
+ from slime.utils.ppo_utils import (
+@@ -83,14 +84,63 @@ def collate(data, indices, device):
+     return {"input_ids": ids, "attention_mask": attention, "use_cache": False}
+ 
+ 
+-def response_log_probs(logits, input_ids, lengths, response_lengths, temperature):
++def parallel_batch(batch, parallel_state):
++    """Shard sequence inputs with Turbo, preserving global causal positions."""
++    if parallel_state.get_cp_group_size() == 1:
++        return batch, 0
++    from fsdp_turbo.distributed.context_parallel.batch import pad_tensor_to_group, split_sequence_batch
++
++    group = parallel_state.get_cp_group()
++    inputs = split_sequence_batch(batch, group, sequence_keys=("input_ids",), build_position_ids=True)
++    padding = pad_tensor_to_group(batch["attention_mask"], group, dim=1)
++    start = dist.get_rank(group) * inputs["input_ids"].shape[1]
++    query_positions = torch.arange(start, start + inputs["input_ids"].shape[1], device=padding.device)
++    key_positions = torch.arange(padding.shape[1], device=padding.device)
++    allowed = (key_positions[None, :] <= query_positions[:, None])[None, None] & padding[:, None, None, :].bool()
++    # KV-AllGather preserves local Q: its attention mask must cover global K.
++    inputs["attention_mask"] = torch.zeros(allowed.shape, device=padding.device).masked_fill(
++        ~allowed, torch.finfo(torch.float32).min,
++    )
++    return inputs, start
++
++
++def parallel_logits(logits, vocab_size, parallel_state):
++    """Normalize Turbo output layouts before the shared policy calculation."""
++    from torch.distributed.tensor import DTensor, Shard
++
++    if isinstance(logits, DTensor):
++        logits = logits.full_tensor()
++    if logits.shape[-1] != vocab_size:
++        size = parallel_state.get_tp_group_size()
++        if logits.shape[-1] * size != vocab_size:
++            raise ValueError("The TP LM-head output does not cover the configured vocabulary")
++        # Reuse DTensor's replicated-loss gradient semantics instead of
++        # introducing a second tensor-parallel collective implementation.
++        logits = DTensor.from_local(
++            logits, parallel_state.get_tp_device_mesh(), [Shard(-1)], run_check=False,
++        ).full_tensor()
++    return logits
++
++
++def response_log_probs(logits, input_ids, lengths, response_lengths, temperature, *, sequence_start=0, cp_group=None):
+     """The first response target is predicted at prompt_length-1, including EOS."""
+     result = []
+     for row, (length, response) in enumerate(zip(lengths, response_lengths, strict=True)):
+         prompt = length - response
+-        rows = logits[row, prompt - 1:length - 1].float() / temperature
+-        targets = input_ids[row, prompt:length]
+-        result.append(-F.cross_entropy(rows, targets, reduction="none"))
++        start = max(prompt - 1, sequence_start)
++        end = min(length - 1, sequence_start + logits.shape[1])
++        if end > start:
++            rows = logits[row, start - sequence_start:end - sequence_start].float() / temperature
++            targets = input_ids[row, start + 1:end + 1]
++            value = -F.cross_entropy(rows, targets, reduction="none")
++            value = F.pad(value, (start - (prompt - 1), length - 1 - end))
++        else:
++            value = logits[row].sum() * 0 + logits.new_zeros(response, dtype=torch.float32)
++        if cp_group is not None and dist.get_world_size(cp_group) > 1:
++            from fsdp_turbo.distributed.context_parallel.loss import cp_all_reduce_forward_backward
++
++            value = cp_all_reduce_forward_backward(value, cp_group)
++        result.append(value)
+     return result
+ 
+ 
+diff --git a/slime/backends/fsdp_utils/model.py b/slime/backends/fsdp_utils/model.py
+index 5ef9200a244c562a5a58a78556dc79ccfb3e66ea..cf63bea3ed115a17aa41329b288e587b0d968958 100644
+--- a/slime/backends/fsdp_utils/model.py
++++ b/slime/backends/fsdp_utils/model.py
+@@ -163,31 +163,46 @@ def _wrap_units(model, patterns=None, *, match=None):
+     return [name for name in modules if name in units]
+ 
+ 
+-def wrap_model(model, world_size, args=None):
++def wrap_model(model, world_size, args=None, config=None):
+     from fsdp_turbo.fsdp_turbo import FSDPTurbo
+-    from fsdp_turbo.fsdp_turbo_config import DistributedConfig, FSDPPlanConfig, FSDPTurboConfig
+     from fsdp_turbo.utils.str_match import module_name_match
+ 
++    from .parallel import load_turbo_config
++
++    config = load_turbo_config(args, world_size) if config is None else config
++    if config.distributed.kv_allgather_parallel_size * config.distributed.ulysses_parallel_size > 1:
++        layer_types = getattr(model.config, "layer_types", None)
++        if (layer_types and any(kind != "full_attention" for kind in layer_types)) or (
++            not layer_types and getattr(model.config, "sliding_window", None)
++        ):
++            raise ValueError("FSDP context parallelism requires full-causal attention; sliding/hybrid attention needs a model-specific adapter")
++    plan = config.distributed.fsdp_plan
+     patterns = getattr(args, "fsdp_wrap_modules", None)
+-    units = _wrap_units(model, patterns, match=module_name_match)
+-    config = FSDPTurboConfig(
+-        distributed=DistributedConfig(
+-            data_parallel_size=1,
+-            fully_shard_parallel_size=world_size,
+-            tensor_parallel_size=1,
+-            expert_parallel_size=1,
+-            fsdp_plan=FSDPPlanConfig(
+-                apply_modules={name: {} for name in units},
+-                fsdp_implementation="native",
+-                param_dtype="bf16",
+-                reduce_dtype="fp32",
+-                cpu_offload=False,
+-                num_to_forward_prefetch=0,
+-                num_to_backward_prefetch=0,
+-            ),
+-        )
+-    )
++    if patterns or not plan.apply_modules:
++        units = _wrap_units(model, patterns, match=module_name_match)
++        plan.apply_modules = {name: {} for name in units}
++    if config.distributed.tp_plan.sequence_parallel:
++        from torch.distributed.tensor import Replicate, Shard
++        from torch.distributed.tensor.parallel import PrepareModuleInput, PrepareModuleOutput, parallelize_module
++        from fsdp_turbo.distributed.parallel_state import init_parallel_state
++
++        mesh = init_parallel_state(config).get_tp_device_mesh()
++        # HF supplies full ordinary tensors at norm boundaries; annotate them
++        # before Turbo's SequenceParallel hook consumes sequence-local inputs.
++        inputs = {
++            name: PrepareModuleInput(input_layouts=Replicate(), desired_input_layouts=Shard(1))
++            for name, _ in model.named_modules()
++            if any(module_name_match(pattern, name) for pattern in config.distributed.tp_plan.sequence_parallel)
++        }
++        parallelize_module(model, mesh, inputs)
+     wrapped = FSDPTurbo(config, model)
++    if config.distributed.tp_plan.sequence_parallel:
++        # Stock HF consumers expect a complete local sequence. Keep norm
++        # computation sequence-sharded while adapting its output boundary.
++        parallelize_module(model, mesh, {
++            name: PrepareModuleOutput(output_layouts=Shard(1), desired_output_layouts=Replicate(), use_local_output=True)
++            for name in inputs
++        })
+     reshard_model(model)
+     return wrapped
+ 
+diff --git a/slime/backends/fsdp_utils/parallel.py b/slime/backends/fsdp_utils/parallel.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..7a1895de484e0693a4a0778881b95aea3ea5b402
+--- /dev/null
++++ b/slime/backends/fsdp_utils/parallel.py
+@@ -0,0 +1,154 @@
++"""Adapt Slime sample partitions to FSDPTurbo's existing parallel meshes."""
++
++import json
++from dataclasses import asdict, dataclass, fields, is_dataclass
++from os import PathLike
++from pathlib import Path
++
++
++_PARALLEL_SIZES = (
++    "fully_shard_parallel_size", "tensor_parallel_size", "expert_parallel_size",
++    "expert_fully_shard_parallel_size", "kv_allgather_parallel_size", "ulysses_parallel_size",
++)
++
++
++def _positive_size(value, name):
++    if type(value) is not int or value < 1:
++        raise ValueError(f"{name} must be a positive integer")
++    return value
++
++
++def validate_topology(config, world_size):
++    """Validate the three independent mesh products used by pinned Turbo."""
++    _positive_size(world_size, "world_size")
++    distributed = config.distributed
++    for name in _PARALLEL_SIZES:
++        _positive_size(getattr(distributed, name), name)
++    products = {
++        "FSDP * TP": distributed.fully_shard_parallel_size * distributed.tensor_parallel_size,
++        "expert FSDP * EP": distributed.expert_fully_shard_parallel_size * distributed.expert_parallel_size,
++        "KV-AllGather * Ulysses * TP": (
++            distributed.kv_allgather_parallel_size * distributed.ulysses_parallel_size
++            * distributed.tensor_parallel_size
++        ),
++    }
++    for name, size in products.items():
++        if world_size % size:
++            raise ValueError(f"world_size={world_size} must be divisible by {name}={size}")
++
++
++def load_turbo_config(args, world_size):
++    """Use Turbo's YAML loader; retain the existing pure-FSDP default."""
++    from fsdp_turbo.fsdp_turbo_config import (
++        DistributedConfig, FSDPPlanConfig, FSDPTurboConfig, load_config_from_yaml,
++    )
++
++    if getattr(args, "fsdp_config", None):
++        import yaml
++
++        raw = yaml.safe_load(Path(args.fsdp_config).read_text(encoding="utf-8")) or {}
++        distributed_raw = raw.get("distributed") or {}
++        unknown = set(distributed_raw) - {field.name for field in fields(DistributedConfig)}
++        if unknown:
++            raise ValueError(f"Unsupported Turbo distributed configuration keys: {sorted(unknown)}")
++        config = load_config_from_yaml(args.fsdp_config)
++        plan = config.distributed.fsdp_plan
++        # Native FSDP2 composes with Torch TP DTensors. Keep those parameters
++        # under FSDP so it supplies compute casting and data-axis reduction.
++        # Turbo's automatic TP exclusions would otherwise leave TP-only weights
++        # outside both responsibilities. Preserve exclusions requested by YAML.
++        if plan.fsdp_implementation == "native":
++            requested = (raw.get("distributed", {}).get("fsdp_plan") or {}).get("ignored_modules") or []
++            tp = config.distributed.tp_plan
++            automatic = set(tp.colwise_parallel + tp.rowwise_parallel) - set(requested)
++            plan.ignored_modules = [name for name in plan.ignored_modules if name not in automatic]
++        # YAML may configure only topology. Keep Slime's existing mixed-precision
++        # defaults; an explicit 'fp32' value still selects FP32 computation.
++        if plan.param_dtype is None:
++            plan.param_dtype = "bf16"
++        if plan.reduce_dtype is None:
++            plan.reduce_dtype = "fp32"
++    else:
++        config = FSDPTurboConfig(distributed=DistributedConfig(
++            fully_shard_parallel_size=world_size,
++            fsdp_plan=FSDPPlanConfig(
++                param_dtype="bf16", reduce_dtype="fp32", fsdp_implementation="native",
++            ),
++        ))
++    if config.distributed.fsdp_plan.fsdp_implementation != "native":
++        raise ValueError("The Slime FSDP backend requires the native FSDP2 implementation")
++    if config.distributed.fsdp_plan.cpu_offload:
++        raise ValueError("The Slime FSDP backend does not support CPU offload")
++    validate_topology(config, world_size)
++    # Turbo derives both leading replication dimensions from WORLD_SIZE rather
++    # than taking the similarly named dataclass fields as independent inputs.
++    distributed = config.distributed
++    distributed.data_parallel_size = world_size // (
++        distributed.fully_shard_parallel_size * distributed.tensor_parallel_size
++    )
++    distributed.expert_data_parallel_size = world_size // (
++        distributed.expert_fully_shard_parallel_size * distributed.expert_parallel_size
++    )
++    return config
++
++
++@dataclass(frozen=True)
++class ParallelContext:
++    """TP and CP ranks share samples; EP exchanges experts within data ranks."""
++
++    config: object
++    rank: int
++    world_size: int
++
++    def __post_init__(self):
++        validate_topology(self.config, self.world_size)
++        if type(self.rank) is not int or not 0 <= self.rank < self.world_size:
++            raise ValueError("rank must identify a rank in the training world")
++
++    @property
++    def tp_size(self):
++        return self.config.distributed.tensor_parallel_size
++
++    @property
++    def cp_size(self):
++        distributed = self.config.distributed
++        return distributed.kv_allgather_parallel_size * distributed.ulysses_parallel_size
++
++    @property
++    def model_parallel_size(self):
++        return self.tp_size * self.cp_size
++
++    @property
++    def data_size(self):
++        return self.world_size // self.model_parallel_size
++
++    @property
++    def data_rank(self):
++        # Turbo's context mesh is (data, kvallgather, ulysses, tp).
++        return self.rank // self.model_parallel_size
++
++    @property
++    def model_rank(self):
++        return self.rank % self.model_parallel_size
++
++    @property
++    def is_data_leader(self):
++        return self.model_rank == 0
++
++    def data_group(self, parallel_state):
++        """Return a group containing one rank for every independent sample shard."""
++        return parallel_state.get_group("data")
++
++
++def config_signature(config):
++    """Record effective parallel plans, excluding filesystem source locations."""
++    def encode(value):
++        if callable(value):
++            return value.__module__ + "." + value.__qualname__
++        if isinstance(value, PathLike):
++            return str(value)
++        return str(value)
++
++    value = asdict(config) if is_dataclass(config) else vars(config)
++    plans = {key: value[key] for key in ("distributed", "memory", "module_patches", "quantization") if key in value}
++    return json.loads(json.dumps(plans, sort_keys=True, default=encode))
+diff --git a/slime/backends/fsdp_utils/trainer.py b/slime/backends/fsdp_utils/trainer.py
+index 1df9ca18ef1d90faaf0bb8fc6cf30162df4d75e5..82cd62a17bbb9df45f357c315636571acd550a51 100644
+--- a/slime/backends/fsdp_utils/trainer.py
++++ b/slime/backends/fsdp_utils/trainer.py
+@@ -11,9 +11,10 @@ from slime.utils.distributed_utils import get_gloo_group
+ from .loss import collate, microbatch_loss, response_log_probs, validate_batch
+ from .model import load_model, reshard_model, wrap_model
+ from .optimizer import make_optimizer
++from .parallel import ParallelContext, config_signature, load_turbo_config
+ 
+ 
+-def collective_validate(data, args, vocab_size):
++def collective_validate(data, args, vocab_size, parallel=None):
+     """Reject a bad rank's input on every rank before any model collectives."""
+     error = None
+     try:
+@@ -31,6 +32,12 @@ def collective_validate(data, args, vocab_size):
+     plan["mask_sums"] = [int(torch.as_tensor(mask).sum()) for mask in data["loss_masks"]]
+     plans = [None] * dist.get_world_size()
+     dist.all_gather_object(plans, plan, group=get_gloo_group())
++    if parallel is not None:
++        copies = parallel.model_parallel_size
++        for start in range(0, len(plans), copies):
++            if any(other != plans[start] for other in plans[start:start + copies]):
++                raise ValueError("TP/CP ranks received different sample partitions")
++        plans = plans[::copies]
+     for other in plans:
+         if any(other[key] != plan[key] for key in ("num_microbatches", "global_batch_sizes")):
+             raise ValueError("Training ranks disagree on optimizer-step schedule")
+@@ -65,10 +72,17 @@ def collective_validate(data, args, vocab_size):
+ 
+ def clip_sharded_gradients(model, max_norm):
+     from fsdp_turbo.training.clip_grads import clip_grad_by_norm, compute_grad_norm
++    from torch.distributed.tensor import DTensor, Partial, Replicate
+ 
+     parameters = [parameter for parameter in model.parameters() if parameter.requires_grad]
+-    if any(parameter.grad is None for parameter in parameters):
+-        raise ValueError("Policy backward left a parameter without a gradient")
++    if not any(parameter.grad is not None for parameter in parameters):
++        raise ValueError("Policy backward produced no gradients")
++    for parameter in parameters:
++        gradient = parameter.grad
++        if isinstance(gradient, DTensor) and any(isinstance(p, Partial) for p in gradient.placements):
++            parameter.grad = gradient.redistribute(
++                placements=[Replicate() if isinstance(p, Partial) else p for p in gradient.placements],
++            )
+     norm = compute_grad_norm(parameters)
+     if not math.isfinite(norm):
+         raise ValueError("Nonfinite policy gradient norm; optimizer step cancelled")
+@@ -84,21 +98,35 @@ class FSDPTrainer:
+         if accelerator.device_type() == "npu" and backend != "hccl":
+             raise RuntimeError("FSDPTurbo did not select the Ascend HCCL runtime")
+         self.args = args
++        config = load_turbo_config(args, dist.get_world_size())
++        self.parallel = ParallelContext(config, dist.get_rank(), dist.get_world_size())
++        signatures = [None] * dist.get_world_size()
++        dist.all_gather_object(signatures, config_signature(config), group=get_gloo_group())
++        if any(value != signatures[0] for value in signatures):
++            raise ValueError("Training ranks disagree on FSDPTurbo configuration")
+         self.model = load_model(args)
+-        self.turbo = wrap_model(self.model, dist.get_world_size(), args)
++        self.turbo = wrap_model(self.model, dist.get_world_size(), args, config)
+         self.optimizer = make_optimizer(self.model, args)
+         self.optimizer_steps = 0
+         self.last_rollout_id = None
+ 
+     def _forward(self, data, indices):
+         batch = collate(data, indices, accelerator.device())
+-        logits = self.turbo(**batch).logits
++        from .loss import parallel_batch, parallel_logits
++
++        inputs, sequence_start = parallel_batch(batch, self.turbo.parallel_state)
++        logits = parallel_logits(self.turbo(**inputs).logits, self.model.config.vocab_size,
++                                 self.turbo.parallel_state)
++        if logits.shape[:2] != inputs["input_ids"].shape:
++            raise ValueError("The TP/SP model plan must preserve the local batch and sequence dimensions")
+         return response_log_probs(logits, batch["input_ids"], [data["total_lengths"][i] for i in indices],
+-                                  [data["response_lengths"][i] for i in indices], self.args.rollout_temperature)
++                                  [data["response_lengths"][i] for i in indices], self.args.rollout_temperature,
++                                  sequence_start=sequence_start,
++                                  cp_group=self.turbo.parallel_state.get_cp_group())
+ 
+     def train_batch(self, rollout_id, data):
+-        args, world = self.args, dist.get_world_size()
+-        collective_validate(data, args, self.model.config.vocab_size)
++        args, world = self.args, self.parallel.data_size
++        collective_validate(data, args, self.model.config.vocab_size, self.parallel)
+         # Freeze old-policy logprobs for the ENTIRE rollout before any updates.
+         try:
+             if args.use_rollout_logprobs:
+@@ -116,7 +144,7 @@ class FSDPTrainer:
+             reshard_model(self.model)
+         offset = 0
+         reports = []
+-        for step, (count, global_size) in enumerate(zip(data["num_microbatches"], data["global_batch_sizes"], strict=True)):
++        for count, global_size in zip(data["num_microbatches"], data["global_batch_sizes"], strict=True):
+             self.optimizer.zero_grad(set_to_none=True)
+             metrics = torch.zeros(3, device=accelerator.device())
+             for indices in data["micro_batch_indices"][offset:offset + count]:
+@@ -126,7 +154,7 @@ class FSDPTrainer:
+                 # Do not divide again by the number of microbatches.
+                 (loss * (world / global_size)).backward()
+                 metrics += micro_metrics
+-            dist.all_reduce(metrics)
++            dist.all_reduce(metrics, group=self.parallel.data_group(self.turbo.parallel_state))
+             metrics /= global_size
+             if not torch.isfinite(metrics).all():
+                 raise ValueError("Nonfinite policy metrics; optimizer step cancelled")
+-- 
+2.39.5 (Apple Git-154)
+
