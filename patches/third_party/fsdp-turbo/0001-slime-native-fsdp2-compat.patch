@@ -1,0 +1,122 @@
+From 31cf3f5481f719fe8d4996a0623da8c67f21dca8 Mon Sep 17 00:00:00 2001
+From: yiweiyun <yiweiyun@huawei.com>
+Date: Tue, 8 Dec 2026 16:14:29 +0800
+Subject: [PATCH] fix(fsdp): adapt pinned Turbo for Slime native FSDP2
+
+Keep the pinned dependency baseline and combine the final source changes:
+- delegate accelerator and NPU allocator APIs to the device backend;
+- include native FSDP2 _StridedShard placements in global gradient norms;
+- reuse the configured mixed-precision policy for expert FSDP.
+
+The resulting source tree is unchanged from the previously replayed
+three-patch stack. No intermediate acceptance tools or dependency changes
+are introduced.
+
+Base-commit: 262f5ba4ae266d62b01c7e8a2e2bc46d46d1a0c3
+Backport-of: 46dd1d1e87170a2180ceab4c3e5623f34304fe2e
+Backport-of: cef4e9948f273a7e194ee4343511bc0a2240dbb7
+Signed-off-by: yiweiyun <yiweiyun@huawei.com>
+---
+ .../expert_fully_shard_parallel.py            |  4 ++--
+ fsdp_turbo/training/clip_grads.py             |  4 ++--
+ fsdp_turbo/utils/device.py                    | 24 +++++++++++++++++--
+ 3 files changed, 26 insertions(+), 6 deletions(-)
+
+diff --git a/fsdp_turbo/distributed/expert_parallel/expert_fully_shard_parallel.py b/fsdp_turbo/distributed/expert_parallel/expert_fully_shard_parallel.py
+index 4f0be31ca249afce330dae83381239d77bc2c423..bf6237918e0c787a0008f4e6c2cc1aa80780e439 100644
+--- a/fsdp_turbo/distributed/expert_parallel/expert_fully_shard_parallel.py
++++ b/fsdp_turbo/distributed/expert_parallel/expert_fully_shard_parallel.py
+@@ -1,13 +1,13 @@
+ import logging
+ 
+ import torch
+-from torch.distributed.fsdp import MixedPrecisionPolicy
+ from torch.distributed.tensor import Shard
+ 
+ from fsdp_turbo.distributed.fully_shard_parallel.fully_shard_parallel import (
+     get_fsdp_hook_modules,
+     find_hook_module,
+     get_offload_policy,
++    get_mixprecision_policy,
+ )
+ from fsdp_turbo.fsdp_turbo_config import EPPlanConfig, FSDPPlanConfig
+ from fsdp_turbo.distributed.fine_grained_fully_shard import get_fsdp_strategy
+@@ -37,7 +37,7 @@ def expert_fully_shard_modules(
+ 
+     config = {
+         'mesh': efsdp_mesh,
+-        'mp_policy': MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32),
++        'mp_policy': get_mixprecision_policy(fsdp_plan),
+         'offload_policy': offload_policy,
+         'shard_placement_fn': shard_placement_fn,
+     }
+diff --git a/fsdp_turbo/training/clip_grads.py b/fsdp_turbo/training/clip_grads.py
+index 785a0eb938f9bc01a6bada4634d453320d29bb5a..cc9b7f2bbbbbda90961ea1340894f89a9d7a4391 100644
+--- a/fsdp_turbo/training/clip_grads.py
++++ b/fsdp_turbo/training/clip_grads.py
+@@ -21,7 +21,7 @@ from torch import inf
+ 
+ try:
+     from torch.distributed._tensor import DTensor
+-    from torch.distributed.tensor.placement_types import Shard
++    from torch.distributed.tensor.placement_types import Shard, _StridedShard
+ 
+     _HAS_DTENSOR = True
+ except ImportError:
+@@ -65,7 +65,7 @@ def _get_shard_groups_if_dtensor(
+     # requires an all-reduce for norm sync.
+     groups = []
+     for dim_idx, placement in enumerate(tensor.placements):
+-        if isinstance(placement, Shard):
++        if isinstance(placement, (Shard, _StridedShard)):
+             groups.append(mesh.get_group(dim_idx))
+     return groups
+ 
+diff --git a/fsdp_turbo/utils/device.py b/fsdp_turbo/utils/device.py
+index 9f4a3dc3063d22ce28dd7d1be8e4f5eb225c339b..da1ac62dedd5fb2320d2f4926ff1466a1f4d36ef 100644
+--- a/fsdp_turbo/utils/device.py
++++ b/fsdp_turbo/utils/device.py
+@@ -17,7 +17,7 @@ def accelerator_getattr(module, fallback_module):
+     return __getattr__
+ 
+ 
+-def set_accelerator_compatible():
++def set_accelerator_compatible() -> str:
+     """Set up ``torch.accelerator`` to delegate to the detected device backend.
+ 
+     Automatically detects the available accelerator in the following order:
+@@ -45,10 +45,30 @@ def set_accelerator_compatible():
+ 
+     accelerator_module = types.ModuleType('torch.accelerator')
+     accelerator_module.__doc__ = f'Fallback accelerator module that delegates to {fallback_module}'
++    # Prefer backend APIs: torch 2.9+ accelerator C bindings bypass transfer_to_npu.
+     for attr in dir(torch.accelerator):
+         if attr.startswith('__'):
+             continue
+-        setattr(accelerator_module, attr, getattr(torch.accelerator, attr))
++        if hasattr(fallback_module, attr):
++            setattr(accelerator_module, attr, getattr(fallback_module, attr))
++        else:
++            setattr(accelerator_module, attr, getattr(torch.accelerator, attr))
++
++    # torch_npu uses its own allocator rather than PyTorch's DeviceAllocator.
++    # Existing generic memory functions therefore also need backend delegation.
++    if backend == "hccl":
++        for name in (
++            "empty_cache",
++            "memory_allocated",
++            "memory_reserved",
++            "max_memory_allocated",
++            "max_memory_reserved",
++            "memory_stats",
++            "reset_peak_memory_stats",
++            "reset_accumulated_memory_stats",
++        ):
++            if hasattr(fallback_module, name):
++                setattr(accelerator_module, name, getattr(fallback_module, name))
+ 
+     accelerator_module.__getattr__ = accelerator_getattr(accelerator_module, fallback_module)
+     torch.accelerator = accelerator_module
+-- 
+2.39.5 (Apple Git-154)
+

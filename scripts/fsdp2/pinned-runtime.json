@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "scope": "Slime A2 FSDPTurbo / Native FSDP2 training runtime",
+  "base_image": "quay.io/ascend/cann:9.1.0-910b-ubuntu22.04-py3.12",
+  "base_image_digest": "sha256:cfa76a9bcd84dd81c487d6d26edb8b95e2140525891009ccb6009e5cd2544d8e",
+  "python_series": "3.12",
+  "cann": "9.1.0",
+  "packages": {
+    "torch": "2.10.0",
+    "torch-npu": "2.10.0.post6",
+    "torchvision": "0.25.0",
+    "transformers": "5.12.1"
+  },
+  "turbo": {
+    "base_commit": "262f5ba4ae266d62b01c7e8a2e2bc46d46d1a0c3",
+    "reference_commit": "31cf3f5481f719fe8d4996a0623da8c67f21dca8",
+    "patch": "patches/third_party/fsdp-turbo/0001-slime-native-fsdp2-compat.patch",
+    "patch_sha256": "a013648ea98433432eea217f0daa25e5bec0cea46f77f3107f65b85d286d6e93",
+    "device_sha256": "31a15a15e01a0cbbff7b18acc2a32b16f0d3ddf49195871f274d069c908b7ba3",
+    "clip_grads_sha256": "4f57f330f4fe389638589e68e1bc094d6af298270999047dbb1cc589b7f3b909",
+    "expert_fully_shard_sha256": "d88090e7519efe78c6919baa982b820ad43c0766baef54e60b685aa99beba66f"
+  },
+  "note": "Core training pins are from Dockerfile.a2.ubuntu22.04.cann910.latest. This is not a rebuild or validation of its Megatron/SGLang inference stack. No legacy Docker helper is used."
+}

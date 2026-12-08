@@ -64,6 +64,15 @@ base_commit = "18868a79b0b083a093798a94ed0f8cb4f71b9c14"
 sha256 = "cd1a66c93b1d325d67ce14d91608eb4595c4d40b4b9725abd07bd1438e229203"
 
 [[patches]]
+id = "slime:sglang-client-compat"
+category = "features"
+target = "slime"
+file = "sglang-client-compat.patch"
+summary = "Authenticate SGLang admin requests and use the ordinary API key for weight version queries"
+base_commit = "18868a79b0b083a093798a94ed0f8cb4f71b9c14"
+sha256 = "759794dc1153d98409c50c10679052c8b66a6156e0a74d6210a7940fe775c309"
+
+[[patches]]
 id = "mbridge:npu-device"
 category = "third_party"
 target = "mbridge"
@@ -260,10 +269,21 @@ base_commit = "9aa4e69d8b83adfe73871446d2467af1a8d2c99d"
 sha256 = "ad387671961868c2e8a4c90a62e85b03e18618c7ccc4d8b65292c9488e66e1e7"
 
 [[patches]]
-id = "slime:sglang-client-compat"
+id = "slime:features:fsdpturbo-backend"
 category = "features"
 target = "slime"
-file = "sglang-client-compat.patch"
-summary = "Authenticate SGLang admin requests and use the ordinary API key for weight version queries"
+file = "fsdpturbo-backend.patch"
+summary = "FSDPTurbo final production backend: model providers, parallel plans, shared policy updates, optimizer factory, training recovery and SGLang publication"
+issue = "https://gitcode.com/Ascend/slime-ascend/issues/38"
 base_commit = "18868a79b0b083a093798a94ed0f8cb4f71b9c14"
-sha256 = "759794dc1153d98409c50c10679052c8b66a6156e0a74d6210a7940fe775c309"
+sha256 = "58588e4f0c87a71693ee417256aad027c85271caa78d6bbb303645be5ed14b61"
+
+[[patches]]
+id = "fsdp-turbo:slime-native-fsdp2-compat"
+category = "third_party"
+target = "fsdp-turbo"
+file = "fsdp-turbo/0001-slime-native-fsdp2-compat.patch"
+summary = "Pinned Turbo compatibility for NPU delegation, native FSDP2 strided-shard norms and configured expert precision"
+issue = "https://gitcode.com/Ascend/slime-ascend/issues/38"
+base_commit = "262f5ba4ae266d62b01c7e8a2e2bc46d46d1a0c3"
+sha256 = "a013648ea98433432eea217f0daa25e5bec0cea46f77f3107f65b85d286d6e93"

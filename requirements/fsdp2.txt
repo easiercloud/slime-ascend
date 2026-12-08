@@ -1,0 +1,3 @@
+# Inherit the original A2 image's CANN 9.1, Python 3.12, torch 2.10 and torch-npu post6.
+# The venv keeps the same Transformers version as the Slime-Ascend image.
+transformers==5.12.1
